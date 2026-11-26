@@ -73,7 +73,7 @@ def test_book_fields_are_copied_onto_every_chunk():
     records = [RECORD, {**RECORD, "chunk_id": "5a_Crystallography_MZ-0003"}]
     chunks = adapt_chunks(records, book)
     for chunk in chunks:
-        assert chunk.isbn == "9780198567691"
+        assert chunk.isbn == "urn:isbn:9780198567691"
         assert (chunk.chapter_title, chunk.ref_chapter) == ("Crystallography", "5a")
         assert chunk.editors == ["T. Brückel"]
         assert (chunk.year, chunk.publisher) == (2019, "Forschungszentrum Jülich")

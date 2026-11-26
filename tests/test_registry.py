@@ -170,3 +170,32 @@ def test_a_book_chunk_names_its_chapter_and_how_it_is_cited():
     )
 
     assert (chunk.chapter_title, chunk.ref_chapter) == ("Neutron Optics", "Appendix A")
+
+
+@pytest.mark.parametrize("isbn", ["9780131103627", "urn:isbn:9780131103627"])
+def test_an_isbn_is_stored_as_a_urn(isbn):
+    assert BookChunk(text="…", isbn=isbn).isbn == "urn:isbn:9780131103627"
+
+
+@pytest.mark.parametrize(
+    "doi",
+    [
+        "10.1000/182",
+        "doi:10.1000/182",
+        "https://doi.org/10.1000/182",
+        "http://dx.doi.org/10.1000/182",
+    ],
+)
+@pytest.mark.parametrize("category", ["paper", "dataset"])
+def test_a_doi_is_stored_as_its_resolver_url(category, doi):
+    chunk = parse_chunk(category, {"text": "…", "doi": doi})
+    assert chunk.doi == "https://doi.org/10.1000/182"
+
+
+@pytest.mark.parametrize(
+    ("category", "field", "value"),
+    [("book", "isbn", "urn:isbn:"), ("paper", "doi", " https://doi.org/ ")],
+)
+def test_a_bare_identifier_prefix_is_refused(category, field, value):
+    with pytest.raises(ValueError, match=f"`{field}` is empty"):
+        parse_chunk(category, {"text": "…", field: value})

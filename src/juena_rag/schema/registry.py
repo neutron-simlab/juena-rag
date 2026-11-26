@@ -13,15 +13,19 @@ Write that in your own code and ``juena-rag`` validates a batch declaring
 below are the ones shipped, and the examples to copy.
 """
 
-from typing import Any, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
-from pydantic import Field, ValidationError, model_validator
+from pydantic import AfterValidator, Field, ValidationError, model_validator
 
 from juena_rag.schema.models import Chunk, PageProvenance
-from juena_rag.schema.vocabulary import check_range
+from juena_rag.schema.vocabulary import check_range, doi_url, isbn_urn
 
 #: Category name -> the class that claims it.
 _REGISTRY: dict[str, type[Chunk]] = {}
+
+#: Given bare or as a URI, stored as a URI
+Isbn = Annotated[str, AfterValidator(isbn_urn)]
+Doi = Annotated[str, AfterValidator(doi_url)]
 
 
 def register_chunk_class(cls: type[Chunk]) -> type[Chunk]:
@@ -175,7 +179,7 @@ class PaperChunk(LayoutChunk):
 
     category: Literal["paper"] = "paper"
 
-    doi: str | None = None
+    doi: Doi | None = None  # e.g. "https://doi.org/10.1000/182"
     venue: str | None = None
     section: str | None = None  # "Methods", "Results"
 
@@ -205,7 +209,7 @@ class DatasetChunk(LayoutChunk):
 
     category: Literal["dataset"] = "dataset"
 
-    doi: str | None = None
+    doi: Doi | None = None  # e.g. "https://doi.org/10.1000/182"
     instrument: str | None = None
 
 
@@ -242,7 +246,7 @@ class BookChunk(LayoutChunk):
 
     category: Literal["book"] = "book"
 
-    isbn: str | None = None  # ISBN-13, digits only, e.g. "9780198567691"
+    isbn: Isbn | None = None  # ISBN-13, e.g. "urn:isbn:9780198567691"
     chapter_title: str | None = None  # e.g. "Neutron Optics"
     ref_chapter: str | None = None  # how the chapter is cited, e.g. "3", "Appendix A"
     editors: list[str] = Field(default_factory=list)  # for an edited volume

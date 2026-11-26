@@ -96,7 +96,7 @@ def test_the_extras_are_the_records_the_docling_title_and_the_callers_input(expo
     assert chunk.pages == [2]
     assert chunk.provenance == []
     assert chunk.chapter_title == "Crystallography"
-    assert (chunk.isbn, chunk.editors) == ("9783958067448", ["T. B."])
+    assert (chunk.isbn, chunk.editors) == ("urn:isbn:9783958067448", ["T. B."])
 
 
 def test_book_takes_only_the_manual_fields(export):

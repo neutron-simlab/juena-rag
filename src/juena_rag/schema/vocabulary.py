@@ -4,6 +4,7 @@ Imports nothing else in this package, so it is the safest place to look first.
 """
 
 import hashlib
+import re
 from typing import Literal
 
 #: Bumped when the meaning of a stored row changes. Written onto every chunk.
@@ -29,6 +30,14 @@ ChunkKind = Literal["text", "table", "equation", "code_block"]
 #: registered subclass pins one, and it does have a column -- leaving it out would
 #: store the same string twice on every row.
 CHUNK_COLUMNS = frozenset({"text", "source_uri", "language", "chunk_kind", "category"})
+
+#: What an ISBN and a DOI are stored under each a URI
+ISBN_PREFIX = "urn:isbn:"
+DOI_PREFIX = "https://doi.org/"
+
+_ISBN_PREFIX = re.compile(r"^urn:isbn:", re.IGNORECASE)
+# Every common way a DOI is written, so pasting one never doubles the prefix.
+_DOI_PREFIX = re.compile(r"^(?:doi:|https?://(?:dx\.)?doi\.org/)", re.IGNORECASE)
 
 
 def derive_chunk_id(source_id: str, source_revision: str, chunk_index: int) -> str:
@@ -61,6 +70,45 @@ def compute_content_hash(text: str) -> str:
         A SHA-256 hex digest of the text.
     """
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def isbn_urn(isbn: str) -> str:
+    """Write an ISBN as a URN: ``9780131103627`` -> ``urn:isbn:9780131103627``.
+
+    Args:
+        isbn: The ISBN, bare or already a URN.
+
+    Returns:
+        The ISBN prefixed with :data:`ISBN_PREFIX`.
+
+    Raises:
+        ValueError: If nothing is left once the prefix is removed.
+    """
+    return ISBN_PREFIX + _strip_prefix(_ISBN_PREFIX, isbn, "isbn")
+
+
+def doi_url(doi: str) -> str:
+    """Write a DOI as a URL: ``10.1000/182`` -> ``https://doi.org/10.1000/182``.
+
+    Args:
+        doi: The DOI, bare, as ``doi:…``, or as a ``doi.org`` or ``dx.doi.org``
+            URL.
+
+    Returns:
+        The DOI prefixed with :data:`DOI_PREFIX`.
+
+    Raises:
+        ValueError: If nothing is left once the prefix is removed.
+    """
+    return DOI_PREFIX + _strip_prefix(_DOI_PREFIX, doi, "doi")
+
+
+def _strip_prefix(prefix: re.Pattern[str], value: str, name: str) -> str:
+    """Remove ``prefix`` and surrounding whitespace, refusing an empty result."""
+    bare = prefix.sub("", value.strip()).strip()
+    if not bare:
+        raise ValueError(f"`{name}` is empty: {value!r}")
+    return bare
 
 
 def check_range(

@@ -19,6 +19,33 @@ from juena_rag.ingest.code.repository import (  # imported below the skip, delib
 )
 
 
+def test_collect_retains_the_file_outline_once_even_for_overlapping_chunks(tmp_path):
+    pytest.importorskip("chonkie")
+    from juena_rag.ingest.code.pipeline import collect
+
+    (tmp_path / "jobs.py").write_text(
+        "class Job:\n    def run_step(self):\n        return 2\n"
+        + "    # padding\n" * 100
+    )
+    (tmp_path / "sphere.c").write_text("int radius(void) { return 1; }\n")
+    (tmp_path / "fit.cpp").write_text("int size() { return 2; }\n")
+    (tmp_path / "calc.f90").write_text("subroutine calc()\nend subroutine calc\n")
+    (tmp_path / "manual.tex").write_text(r"\section{Heading}")
+    chunks, definitions = collect(
+        a_config(include_globs=["**/*"], chunk_size=120, chunk_overlap=40),
+        tmp_path,
+        None,
+    )
+    assert len(chunks) > 5
+    assert sorted((d.language, d.dotted, d.start_line) for d in definitions) == [
+        ("c", "radius", 1),
+        ("cpp", "size", 1),
+        ("fortran", "calc", 1),
+        ("python", "Job", 1),
+        ("python", "Job.run_step", 2),
+    ]
+
+
 def a_config(**overrides) -> RepoConfig:
     """A config with the jscatter-shaped defaults, so a test names only its point."""
     settings = {

@@ -1,4 +1,4 @@
--- The two tables the package is built around, and their indexes.
+-- Core tables and indexes. The definition index is in definitions.sql.
 --
 -- `<dim>` is not SQL. `juena_rag.store.schema.render_ddl()` replaces it with the
 -- embedding width before this text reaches the database, because pgvector needs

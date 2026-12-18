@@ -12,7 +12,7 @@ from typing import Protocol
 
 from pydantic import BaseModel
 
-from juena_rag.schema.models import SearchResult, SourceRow
+from juena_rag.schema.models import DefinitionHit, SearchResult, SourceRow
 
 #: How many candidates the index retrieves (k), and how many survive to the
 #: caller (n). Over a million rows, k=100 gives 96.4% recall@10 (the share of
@@ -75,13 +75,18 @@ class StoreStatus(BaseModel):
 
 
 class ReadableStore(Protocol):
-    """The five methods a caller needs to read the corpus.
+    """The methods a caller needs to read the corpus.
 
     Both stores implement these, so an application switches between them by
     changing one constructor line; only ``Store`` also writes. Not
     ``runtime_checkable``, for the same reason as
     :class:`~juena_rag.embedding.base.Embedder`.
     """
+
+    def definitions(
+        self, names: Sequence[str], *, sources: Sequence[str], limit: int = 50
+    ) -> list[DefinitionHit]:
+        """Find exact bare and qualified names within the active repository revisions."""
 
     def search(
         self,

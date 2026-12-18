@@ -14,14 +14,29 @@ from builders import a_source
 from fakes import FailingReranker, FakeReranker
 from fastapi.testclient import TestClient
 
-from juena_rag import Chunk, ChunkBatch, SearchResult, SourceRow
+from juena_rag import (
+    Chunk,
+    ChunkBatch,
+    CodeChunk,
+    CodeDefinition,
+    DefinitionHit,
+    SearchResult,
+    SourceRow,
+)
 from juena_rag.service.app import create_app
 from juena_rag.store.base import StoreError, StoreStatus
 from juena_rag.store.http import HttpStore
 from juena_rag.store.pgvector import Store
 
 #: The contract. `HttpStore` has exactly these and nothing else of `Store`'s.
-READ_METHODS = ("search", "list_sources", "get_structure", "status", "ping")
+READ_METHODS = (
+    "search",
+    "definitions",
+    "list_sources",
+    "get_structure",
+    "status",
+    "ping",
+)
 
 #: Not offered over the network, on purpose: ingestion opens the database
 #: directly, as a job.
@@ -90,6 +105,7 @@ def test_the_read_methods_take_the_same_arguments(name):
     ("name", "returns"),
     [
         ("search", SearchResult),
+        ("definitions", list[DefinitionHit]),
         ("list_sources", list[SourceRow]),
         ("get_structure", SourceRow | None),
         ("status", StoreStatus),
@@ -100,6 +116,72 @@ def test_the_read_methods_return_the_same_shape(name, returns):
     for implementation in (Store, HttpStore):
         annotation = inspect.signature(getattr(implementation, name)).return_annotation
         assert annotation == returns, f"{implementation.__name__}.{name}"
+
+
+def code_batch(source_id="sample", revision="v1", method="step"):
+    return ChunkBatch(
+        source=a_source(source_id=source_id, revision=revision, category="code"),
+        chunks=[
+            CodeChunk(
+                text=f"def {method}(): pass", source_uri="job.py", language="python"
+            )
+        ],
+        definitions=[
+            CodeDefinition(
+                source_uri="job.py",
+                language="python",
+                name=method,
+                dotted=f"{owner}.{method}",
+                start_line=line,
+                end_line=line + 1,
+            )
+            for owner, line in (("A", 2), ("B", 8))
+        ],
+    )
+
+
+def test_exact_definitions_are_scoped_ordered_and_revision_safe(store, any_store):
+    store.replace_source(code_batch())
+    store.replace_source(code_batch("other"))
+    scope = ["sample"]
+    assert any_store.definitions(["Step", "ste", "%"], sources=scope) == []
+    hits = any_store.definitions(["step", "B.step"], sources=scope)
+    assert [(hit.dotted, hit.start_line) for hit in hits] == [
+        ("B.step", 8),
+        ("A.step", 2),
+    ]
+    assert all(hit.source_id == "sample" and hit.revision == "v1" for hit in hits)
+    assert any_store.definitions(["B.step"], sources=scope, limit=1) == hits[:1]
+    assert any_store.definitions(["step"], sources=scope, limit=1) == hits[1:]
+    store.upsert_chunks(code_batch(revision="pending", method="hidden"))
+    assert any_store.definitions(["hidden"], sources=scope) == []
+    store.replace_source(code_batch(method="new"))
+    assert any_store.definitions(["step"], sources=scope) == []
+    store.replace_source(code_batch(revision="v2"))
+    assert any_store.definitions(["new"], sources=scope) == []
+    assert any_store.definitions(["A.step"], sources=scope)[0].revision == "v2"
+    store.upsert_chunks(code_batch(revision="v2", method="updated"))
+    assert any_store.definitions(["step"], sources=scope) == []
+    assert len(any_store.definitions(["updated"], sources=scope)) == 2
+    store.delete_chunks("sample", uri="job.py")
+    assert any_store.definitions(["updated"], sources=scope) == []
+    store.delete_source("other")
+    assert any_store.definitions(["step"], sources=["other"]) == []
+
+
+def test_failed_definition_write_rolls_back_the_source(store, database):
+    import psycopg
+
+    store.replace_source(code_batch())
+    database.execute("ALTER TABLE definitions ADD CHECK (name <> 'broken')")
+    database.commit()
+    with pytest.raises(psycopg.errors.CheckViolation):
+        store.replace_source(code_batch(revision="v2", method="broken"))
+    assert store.get_structure("sample").active_revision == "v1"
+    assert len(store.definitions(["step"], sources=["sample"])) == 2
+    assert database.execute(
+        "SELECT DISTINCT source_revision FROM chunks"
+    ).fetchall() == [("v1",)]
 
 
 def test_a_service_that_cannot_be_reached_says_which_one():

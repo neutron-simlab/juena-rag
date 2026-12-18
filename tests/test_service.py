@@ -184,8 +184,26 @@ def test_every_endpoint_is_under_the_version_prefix(store):
     """Read off the OpenAPI schema, which is the same list a client generator uses."""
     paths = create_app(store).openapi()["paths"]
 
-    assert len(paths) == 5, paths
+    assert len(paths) == 6, paths
     assert all(path.startswith(API_PREFIX) for path in paths), paths
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"names": []},
+        {"names": ["name"] * 9},
+        {"names": [""]},
+        {"names": ["bad\x00"]},
+        {"sources": []},
+        {"limit": 0},
+        {"limit": 101},
+        {"source": ["extra"]},
+    ],
+)
+def test_definition_lookup_requires_bounded_names_and_scope(client, override):
+    body = {"names": ["run_step"], "sources": ["sample"], **override}
+    assert client.post("/v1/definitions", json=body).status_code == 422
 
 
 @pytest.mark.parametrize(

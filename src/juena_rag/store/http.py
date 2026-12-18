@@ -9,8 +9,8 @@ from collections.abc import Sequence
 from typing import Any, Self
 from urllib.parse import quote
 
-from juena_rag.schema.boundary import SearchRequest
-from juena_rag.schema.models import SearchResult, SourceRow
+from juena_rag.schema.boundary import DefinitionsRequest, SearchRequest
+from juena_rag.schema.models import DefinitionHit, SearchResult, SourceRow
 from juena_rag.store.base import API_PREFIX, SourceNotFound, StoreError, StoreStatus
 
 try:
@@ -71,8 +71,25 @@ class HttpStore:
         self.close()
 
     # ----------------------------------------------------------------- #
-    # Reading -- the five methods `Store` also has
+    # Reading -- the methods `Store` also has
     # ----------------------------------------------------------------- #
+
+    def definitions(
+        self, names: Sequence[str], *, sources: Sequence[str], limit: int = 50
+    ) -> list[DefinitionHit]:
+        """Look up exact declarations through the service.
+
+        Args:
+            names: Case-sensitive bare or fully qualified names.
+            sources: Repository IDs to search.
+            limit: Maximum number of results.
+
+        Returns:
+            Declarations with their active revisions and line ranges.
+        """
+        request = DefinitionsRequest(names=names, sources=sources, limit=limit)
+        rows = self._read("POST", "/definitions", json=request.model_dump())
+        return [DefinitionHit.model_validate(row) for row in rows]
 
     def search(
         self,

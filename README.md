@@ -76,11 +76,12 @@ passages is the calling application's job.
 
 For an exact code name, use `knowledge.definitions(["Model.fit"], sources=["my-repo"])`
 inside the same client context. This calls `POST /v1/definitions` without embedding
-the question. Names are case-sensitive and can be bare or qualified. Results include
-the active revision, file and inclusive line range. Pass up to eight names and
-32 repository IDs. The default limit is 50 declarations, with a maximum of 100.
-Coverage depends on the Python, C, C++ and Fortran parsers. Use ordinary search
-when the name is ambiguous or the parser missed a declaration.
+the question. Names can be bare or qualified. They are case-sensitive, except
+Fortran names, which match in any letter case with the exact spelling first.
+Results include the active revision, file and inclusive line range. Pass up to
+eight names and 32 repository IDs. The default limit is 50 declarations, with a
+maximum of 100. Coverage depends on the Python, C, C++ and Fortran parsers. Use
+ordinary search when the name is ambiguous or the parser missed a declaration.
 
 ## Upgrade an existing two-table database
 

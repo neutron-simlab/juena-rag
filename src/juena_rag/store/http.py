@@ -80,7 +80,8 @@ class HttpStore:
         """Look up exact declarations through the service.
 
         Args:
-            names: Case-sensitive bare or fully qualified names.
+            names: Bare or fully qualified names. Fortran ones match in any
+                letter case.
             sources: Repository IDs to search.
             limit: Maximum number of results.
 

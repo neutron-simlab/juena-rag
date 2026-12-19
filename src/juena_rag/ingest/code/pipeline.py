@@ -17,7 +17,8 @@ import sys
 import time
 from pathlib import Path
 
-from juena_rag.ingest.code.chunking import chunk_file
+from juena_rag.ingest.code.chunking import chunk_file, detect_language
+from juena_rag.ingest.code.definitions import code_definitions
 from juena_rag.ingest.code.repository import (
     RepoConfig,
     current_revision,
@@ -27,11 +28,15 @@ from juena_rag.ingest.code.repository import (
     read_file,
     sync,
 )
+from juena_rag.parsers import outline
 from juena_rag.schema.boundary import ChunkBatch
-from juena_rag.schema.models import SourceMetadata
+from juena_rag.schema.models import CodeDefinition, SourceMetadata
+from juena_rag.schema.registry import CodeChunk
 
 
-def collect(config: RepoConfig, root: Path, limit: int | None) -> list:
+def collect(
+    config: RepoConfig, root: Path, limit: int | None
+) -> tuple[list[CodeChunk], list[CodeDefinition]]:
     """Chunk every indexable file, numbered continuously across the repository.
 
     Continuity matters: ``chunk_index`` is a chunk's position in the batch, so
@@ -44,13 +49,14 @@ def collect(config: RepoConfig, root: Path, limit: int | None) -> list:
         limit: Only the first this-many files. None means all of them.
 
     Returns:
-        The chunks of every file, in sorted path order.
+        The chunks and declarations of every file, in sorted path order.
     """
     paths = list_files(config, root)
     if limit is not None:
         paths = paths[:limit]
 
     chunks = []
+    definitions = []
     for rel_path in paths:
         try:
             source = read_file(root, rel_path)
@@ -58,18 +64,24 @@ def collect(config: RepoConfig, root: Path, limit: int | None) -> list:
             print(f"  skipped {rel_path}: {error}", file=sys.stderr)
             continue
 
-        chunks.extend(
-            chunk_file(
-                source,
-                rel_path,
-                is_doc=is_doc(config, rel_path),
-                chunk_size=config.chunk_size,
-                chunk_overlap=config.chunk_overlap,
-            )
+        language = detect_language(rel_path)
+        parsed = outline(language, source)
+        pieces = chunk_file(
+            source,
+            rel_path,
+            is_doc=is_doc(config, rel_path),
+            chunk_size=config.chunk_size,
+            chunk_overlap=config.chunk_overlap,
+            definitions=parsed,
         )
+        chunks.extend(pieces)
+        if pieces:
+            definitions.extend(code_definitions(rel_path, language, parsed))
 
-    print(f"  {len(paths)} files -> {len(chunks)} chunks")
-    return chunks
+    print(
+        f"  {len(paths)} files -> {len(chunks)} chunks, {len(definitions)} definitions"
+    )
+    return chunks, definitions
 
 
 def report_tokens(chunks: list, ceiling: int) -> None:
@@ -154,7 +166,7 @@ def ingest_repository(
     revision = current_revision(root)
     print(f"  at {revision[:12]} in {root}")
 
-    chunks = collect(config, root, limit)
+    chunks, definitions = collect(config, root, limit)
     if not chunks:
         print("nothing to ingest", file=sys.stderr)
         return 1
@@ -202,6 +214,7 @@ def ingest_repository(
                 # original -- there is no parsed file to point back at.
             ),
             chunks=chunks,
+            definitions=definitions,
             mode="replace",
         )
 

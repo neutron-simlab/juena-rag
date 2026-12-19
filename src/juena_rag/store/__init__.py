@@ -40,6 +40,7 @@ from juena_rag.store.schema import (
     SchemaError,
     VectorExtensionMissing,
     apply_ddl,
+    migrate_definitions,
     read_ddl,
     render_ddl,
 )
@@ -63,6 +64,7 @@ __all__ = [
     "chunk_extra",
     "chunk_row",
     "chunk_rows",
+    "migrate_definitions",
     "read_ddl",
     "render_ddl",
     "source_row",

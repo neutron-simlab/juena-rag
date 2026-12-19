@@ -221,6 +221,7 @@ def chunk_file(
     chunk_size: int,
     chunk_overlap: int,
     is_doc: bool = False,
+    definitions: list[Definition] | None = None,
 ) -> list[CodeChunk]:
     """Split one file into chunks ready to hand to a ``ChunkBatch``.
 
@@ -236,6 +237,7 @@ def chunk_file(
         chunk_overlap: How many characters consecutive chunks may share. Clamped
             to below ``chunk_size``.
         is_doc: Whether the file is documentation rather than source.
+        definitions: An already parsed outline when ingestion also indexes names.
 
     Returns:
         The file's chunks in order, without blank ones.
@@ -254,7 +256,8 @@ def chunk_file(
     else:
         pieces = _recursive_split(source, language, chunk_size, chunk_overlap)
 
-    definitions = outline(language, source)
+    if definitions is None:
+        definitions = outline(language, source)
     kind = "text" if language in _PROSE_LANGUAGES else "code_block"
     # A LaTeX heading is not a definition, so it belongs in the field meant for a
     # document's structure. Everything else names the code it sits inside.

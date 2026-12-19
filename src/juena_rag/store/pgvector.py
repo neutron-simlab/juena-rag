@@ -1,4 +1,4 @@
-"""Reading and writing the two tables -- the one class a caller actually holds.
+"""Reading and writing the corpus through one store.
 
 Needs the ``[store]`` extra, which is why nothing in ``store/__init__.py`` imports
 it: creating the table works on the base install, talking to it does not. The
@@ -18,8 +18,15 @@ from psycopg_pool import ConnectionPool
 
 from juena_rag.embedding.base import Embedder
 from juena_rag.reranking.base import Reranker, RerankFailed
-from juena_rag.schema.boundary import ChunkBatch
-from juena_rag.schema.models import SearchHit, SearchResult, SourceMetadata, SourceRow
+from juena_rag.schema.boundary import ChunkBatch, DefinitionsRequest
+from juena_rag.schema.models import (
+    CodeDefinition,
+    DefinitionHit,
+    SearchHit,
+    SearchResult,
+    SourceMetadata,
+    SourceRow,
+)
 from juena_rag.store.base import (
     DEFAULT_K,
     DEFAULT_N,
@@ -33,7 +40,7 @@ from juena_rag.store.rows import CHUNK_INSERT_COLUMNS, chunk_rows, source_row
 
 
 class Store:
-    """The pgvector-backed store: one pool, one embedder, ten methods.
+    """The pgvector-backed store with one pool and one embedder.
 
     Opens its own connection pool from ``dsn`` and configures each connection once
     -- the pgvector type adapters, and the iterative-scan setting a filtered vector
@@ -73,7 +80,7 @@ class Store:
                 bulk write; see :meth:`_analyze`.
 
         Raises:
-            StoreError: If the database has no ``chunks`` table.
+            StoreError: If the database still needs schema setup or migration.
             DimensionMismatch: If the column's width differs from the
                 embedder's.
         """
@@ -126,13 +133,18 @@ class Store:
         """
         with self._pool.connection() as connection:
             row = connection.execute(
-                "SELECT atttypmod FROM pg_attribute "
-                "WHERE attrelid = 'chunks'::regclass AND attname = 'embedding'"
+                "SELECT atttypmod, to_regclass('definitions') FROM pg_attribute "
+                "WHERE attrelid = to_regclass('chunks') AND attname = 'embedding'"
             ).fetchone()
         if row is None:
             raise StoreError(
                 "no `chunks` table here. Run `apply_ddl()` once against this "
                 "database before opening a Store on it."
+            )
+        if row[1] is None:
+            raise StoreError(
+                "Missing definitions table. Run migrate_definitions() once, then "
+                "run backfill-definitions for the indexed repositories."
             )
         # For a pgvector column `atttypmod` is the dimension itself, with none of
         # the offset that `varchar` and friends apply.
@@ -181,6 +193,10 @@ class Store:
 
         with self._pool.connection() as connection, connection.transaction():
             _upsert_source(connection, batch.source)
+            connection.execute(
+                "DELETE FROM definitions WHERE source_id = %s",
+                (batch.source.source_id,),
+            )
             # Every chunk of the source goes, before the new ones arrive -- not
             # just the other revisions, and not after the insert.
             #
@@ -197,6 +213,9 @@ class Store:
                 "DELETE FROM chunks WHERE source_id = %s", (batch.source.source_id,)
             )
             _insert_chunks(connection, rows)
+            insert_definitions(
+                connection, batch.source.source_id, revision, batch.definitions
+            )
             connection.execute(
                 "UPDATE sources SET active_revision = %s, updated_at = now() "
                 "WHERE source_id = %s",
@@ -227,12 +246,33 @@ class Store:
             return 0
 
         with self._pool.connection() as connection, connection.transaction():
-            if not _source_exists(connection, batch.source.source_id):
+            if not _lock_source(connection, batch.source.source_id):
                 raise SourceNotFound(
                     f"no source {batch.source.source_id!r}. upsert_chunks() changes "
                     "part of an existing source; use replace_source() to create one."
                 )
+            if batch.source.category == "code":
+                # Replacing a chunk can change its file as well as its contents.
+                # Invalidate the affected files before inserting their new outlines.
+                connection.execute(
+                    """DELETE FROM definitions
+                       WHERE source_id = %s AND source_revision = %s
+                         AND (source_uri = ANY(%s) OR source_uri IN
+                              (SELECT source_uri FROM chunks WHERE chunk_id = ANY(%s)))""",
+                    (
+                        batch.source.source_id,
+                        batch.source.revision,
+                        [row["source_uri"] for row in rows],
+                        [row["chunk_id"] for row in rows],
+                    ),
+                )
             _insert_chunks(connection, rows, on_conflict_update=True)
+            insert_definitions(
+                connection,
+                batch.source.source_id,
+                batch.source.revision,
+                batch.definitions,
+            )
         self._analyze()
         return len(rows)
 
@@ -248,6 +288,7 @@ class Store:
             return
         with self._pool.connection() as connection:
             connection.execute("ANALYZE chunks")
+            connection.execute("ANALYZE definitions")
 
     def delete_chunks(self, source_id: str, *, uri: str) -> int:
         """Remove one file's chunks from a source.
@@ -259,7 +300,13 @@ class Store:
         Returns:
             How many chunks were removed.
         """
-        with self._pool.connection() as connection:
+        with self._pool.connection() as connection, connection.transaction():
+            if not _lock_source(connection, source_id):
+                return 0
+            connection.execute(
+                "DELETE FROM definitions WHERE source_id = %s AND source_uri = %s",
+                (source_id, uri),
+            )
             cursor = connection.execute(
                 "DELETE FROM chunks WHERE source_id = %s AND source_uri = %s",
                 (source_id, uri),
@@ -284,6 +331,39 @@ class Store:
     # ----------------------------------------------------------------- #
     # Reading
     # ----------------------------------------------------------------- #
+
+    def definitions(
+        self, names: Sequence[str], *, sources: Sequence[str], limit: int = 50
+    ) -> list[DefinitionHit]:
+        """Find exact names in the active repository revisions without embedding.
+
+        Args:
+            names: Case-sensitive bare or fully qualified names, in preference order.
+            sources: Repository IDs to search.
+            limit: Maximum number of declarations to return across all sources.
+
+        Returns:
+            Matching file and line ranges, with full-name matches first.
+        """
+        request = DefinitionsRequest(names=names, sources=sources, limit=limit)
+        with (
+            self._pool.connection() as connection,
+            connection.cursor(row_factory=dict_row) as cursor,
+        ):
+            cursor.execute(
+                """SELECT d.source_id, d.source_revision AS revision, d.source_uri,
+                          d.language, d.dotted, d.name, d.start_line, d.end_line
+                   FROM definitions d JOIN sources s ON s.source_id = d.source_id
+                       AND s.active_revision = d.source_revision
+                   WHERE d.source_id = ANY(%(sources)s)
+                     AND (d.dotted = ANY(%(names)s) OR d.name = ANY(%(names)s))
+                   ORDER BY array_position(%(names)s::text[], d.dotted) NULLS LAST,
+                            array_position(%(names)s::text[], d.name) NULLS LAST,
+                            d.source_id, d.source_uri, d.start_line, d.end_line, d.dotted
+                   LIMIT %(limit)s""",
+                request.model_dump(),
+            )
+            return [DefinitionHit.model_validate(row) for row in cursor.fetchall()]
 
     def search(
         self,
@@ -565,11 +645,54 @@ def _upsert_source(connection: Connection, metadata: SourceMetadata) -> None:
     connection.execute(_SOURCE_UPSERT, source_row(metadata))
 
 
-def _source_exists(connection: Connection, source_id: str) -> bool:
+def _lock_source(connection: Connection, source_id: str) -> bool:
+    """Keep file-level edits from racing a definition backfill for this source."""
     row = connection.execute(
-        "SELECT 1 FROM sources WHERE source_id = %s", (source_id,)
+        "SELECT 1 FROM sources WHERE source_id = %s FOR UPDATE", (source_id,)
     ).fetchone()
     return row is not None
+
+
+def insert_definitions(
+    connection: Connection,
+    source_id: str,
+    revision: str,
+    definitions: Sequence[CodeDefinition],
+) -> int:
+    """Insert a repository's declarations in the caller's transaction.
+
+    Args:
+        connection: The current write connection.
+        source_id: Repository being indexed.
+        revision: Commit the files came from.
+        definitions: Parsed declarations for the indexed files.
+
+    Returns:
+        Number of distinct rows inserted.
+    """
+    if not definitions:
+        return 0
+    with connection.cursor() as cursor:
+        cursor.executemany(
+            """INSERT INTO definitions
+               (source_id, source_revision, source_uri, language, dotted, name, start_line, end_line)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+               ON CONFLICT DO NOTHING""",
+            [
+                (
+                    source_id,
+                    revision,
+                    item.source_uri,
+                    item.language,
+                    item.dotted,
+                    item.name,
+                    item.start_line,
+                    item.end_line,
+                )
+                for item in definitions
+            ],
+        )
+        return cursor.rowcount
 
 
 def _insert_chunks(

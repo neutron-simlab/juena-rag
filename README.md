@@ -74,6 +74,43 @@ with HttpStore("http://127.0.0.1:8000") as knowledge:
 The result contains passages and source information. Writing an answer from those
 passages is the calling application's job.
 
+For an exact code name, use `knowledge.definitions(["Model.fit"], sources=["my-repo"])`
+inside the same client context. This calls `POST /v1/definitions` without embedding
+the question. Names are case-sensitive and can be bare or qualified. Results include
+the active revision, file and inclusive line range. Pass up to eight names and
+32 repository IDs. The default limit is 50 declarations, with a maximum of 100.
+Coverage depends on the Python, C, C++ and Fortran parsers. Use ordinary search
+when the name is ambiguous or the parser missed a declaration.
+
+## Upgrade an existing two-table database
+
+Pause imports and load the intended `JUENA_RAG_DSN`. Before starting the updated
+service, add the empty definition index once from the updated package.
+
+```bash
+uv run --extra store python - <<'PY'
+import os
+import psycopg
+from juena_rag.store import migrate_definitions
+
+with psycopg.connect(os.environ["JUENA_RAG_DSN"]) as connection:
+    migrate_definitions(connection)
+PY
+```
+
+Populate it from the local Git clones. Supply the indexed repository IDs and
+the parent directory of the clones, for example
+
+```bash
+uv run --extra store juena-rag backfill-definitions jscatter --cache-dir data/repos
+```
+
+The command reads the files listed in the active revision's chunks directly
+from that commit. It leaves checkouts, chunks and vectors untouched and needs
+no model credentials. Each repository commits separately. If a commit or file
+is missing, restore the clone containing that commit and repeat the command.
+Fresh databases and normal imports already include definitions.
+
 ## Run a local search service
 
 You need **Python 3.11 or newer**, **uv** for managing Python dependencies,

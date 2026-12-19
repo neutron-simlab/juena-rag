@@ -26,10 +26,12 @@ This package validates; the caller transforms. Nothing here parses a PDF, splits
 a table or decides where a chunk should end.
 """
 
-from juena_rag.schema.boundary import ChunkBatch, SearchRequest
+from juena_rag.schema.boundary import ChunkBatch, DefinitionsRequest, SearchRequest
 from juena_rag.schema.models import (
     Chunk,
     ChunkRow,
+    CodeDefinition,
+    DefinitionHit,
     Equation,
     PageProvenance,
     SearchHit,
@@ -66,12 +68,16 @@ __all__ = [
     "CHUNK_COLUMNS",
     "SCHEMA_VERSION",
     "ArtifactFormat",
+    "BookChunk",
     "Chunk",
     "ChunkBatch",
     "ChunkKind",
     "ChunkRow",
     "CodeChunk",
+    "CodeDefinition",
     "DatasetChunk",
+    "DefinitionHit",
+    "DefinitionsRequest",
     "Equation",
     "LayoutChunk",
     "ManualChunk",
@@ -86,7 +92,6 @@ __all__ = [
     "SourceRow",
     "Table",
     "WikiChunk",
-    "BookChunk",
     "chunk_class",
     "compute_content_hash",
     "derive_chunk_id",

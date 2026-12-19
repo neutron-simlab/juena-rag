@@ -1,11 +1,11 @@
 """The `juena-rag` command: what each subcommand does before it needs a service.
 
-No network and no database. `ingest-repo --dry-run` clones a two-file repository
-built in a temporary folder, so it runs the real clone, list, chunk and count; the
-rest check that a bad invocation ends in a sentence and an exit code, not a
-traceback.
+No network. Only the backfill test uses a throwaway database schema.
+`ingest-repo --dry-run` clones a two-file repository built in a temporary
+folder, so it runs the real clone, list, chunk and count.
 """
 
+import os
 import shutil
 import subprocess
 
@@ -141,3 +141,85 @@ def test_serve_without_a_database_is_refused_before_it_starts(monkeypatch, capsy
 
     assert code == 2
     assert "JUENA_RAG_DSN is not set" in capsys.readouterr().err
+
+
+def test_backfill_requires_an_explicit_database(monkeypatch, capsys):
+    monkeypatch.delenv("JUENA_RAG_DSN", raising=False)
+    assert main(["backfill-definitions", "tiny"]) == 2
+    assert "JUENA_RAG_DSN is not set" in capsys.readouterr().err
+
+
+@needs_git
+def test_backfill_only_replaces_definitions_at_the_indexed_commit(
+    upstream, database, store, monkeypatch, capsys
+):
+    from psycopg.conninfo import make_conninfo
+
+    from juena_rag import ChunkBatch, CodeChunk, SourceMetadata
+    from juena_rag.store import migrate_definitions
+
+    revision = subprocess.check_output(
+        ["git", "-C", str(upstream), "rev-parse", "HEAD"], text=True
+    ).strip()
+    store.replace_source(
+        ChunkBatch(
+            source=SourceMetadata(
+                source_id="upstream", category="code", revision=revision
+            ),
+            chunks=[
+                CodeChunk(text=line, language="python", source_uri="fit.py")
+                for line in PYTHON_FILE.splitlines()
+            ],
+        )
+    )
+    namespace = database.execute("SELECT current_schema()").fetchone()[0]
+    dsn = make_conninfo(
+        os.environ["JUENA_RAG_TEST_DSN"], options=f"-c search_path={namespace},public"
+    )
+    monkeypatch.setenv("JUENA_RAG_DSN", dsn)
+    monkeypatch.delenv("BLABLADOR_API_KEY", raising=False)
+    args = ["backfill-definitions", "upstream", "--cache-dir", str(upstream.parent)]
+    database.execute("DROP TABLE definitions")
+    database.commit()
+    assert main(args) == 2
+    assert "migrate_definitions" in capsys.readouterr().err
+    migrate_definitions(database)
+    database.commit()
+
+    # Neither a modified working copy nor a later commit should affect the index.
+    (upstream / "fit.py").write_text("def newer(): pass\n")
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(upstream),
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-am",
+            "newer",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    (upstream / "fit.py").unlink()
+    before = database.execute("SELECT * FROM chunks ORDER BY chunk_id").fetchall()
+    for _ in range(2):
+        assert main(args) == 0
+    assert (
+        database.execute("SELECT * FROM chunks ORDER BY chunk_id").fetchall() == before
+    )
+    hits = store.definitions(["fit", "newer"], sources=["upstream"])
+    assert [(h.dotted, h.revision, h.start_line) for h in hits] == [
+        ("fit", revision, 1)
+    ]
+
+    database.execute(
+        "UPDATE chunks SET source_uri = 'missing.py' WHERE chunk_index = 0"
+    )
+    database.commit()
+    assert main(args) == 1
+    assert "missing.py" in capsys.readouterr().err
+    assert store.definitions(["fit"], sources=["upstream"]) == hits

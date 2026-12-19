@@ -14,6 +14,7 @@ from juena_rag.store import (
     SchemaAlreadyApplied,
     VectorExtensionMissing,
     apply_ddl,
+    migrate_definitions,
     read_ddl,
     render_ddl,
 )
@@ -96,7 +97,47 @@ def test_a_width_that_is_not_an_int_is_refused(dimension):
 def test_the_ddl_applies_to_a_fresh_database(database):
     apply_ddl(database, dimension=8)
 
-    assert schema_module._existing_tables(database) == ["sources", "chunks"]
+    assert schema_module._existing_tables(database) == [
+        "sources",
+        "chunks",
+        "definitions",
+    ]
+
+
+def test_migration_preserves_existing_corpus_and_refuses_a_second_run(database):
+    from fakes import FakeEmbedder
+    from psycopg.conninfo import make_conninfo
+
+    from juena_rag.store import StoreError
+    from juena_rag.store.pgvector import Store
+
+    with pytest.raises(schema_module.SchemaError, match="sources and chunks"):
+        migrate_definitions(database)
+    apply_ddl(database, dimension=8)
+    database.execute("DROP TABLE definitions")
+    database.execute(
+        "INSERT INTO sources (source_id, category, active_revision) VALUES ('s','code','v1')"
+    )
+    database.execute(
+        """INSERT INTO chunks (chunk_id, source_id, source_revision, chunk_index,
+               category, text, content_hash, embedding, embedding_model, schema_version)
+           VALUES ('one','s','v1',0,'code','preserved','hash','[1,2,3,4,5,6,7,8]','test',1)"""
+    )
+    database.commit()
+    namespace = database.execute("SELECT current_schema()").fetchone()[0]
+    dsn = make_conninfo(
+        os.environ["JUENA_RAG_TEST_DSN"], options=f"-c search_path={namespace},public"
+    )
+    with pytest.raises(StoreError, match="migrate_definitions"):
+        Store(dsn, embedder=FakeEmbedder())
+    migrate_definitions(database)
+    assert database.execute("SELECT text FROM chunks").fetchall() == [("preserved",)]
+    assert database.execute("SELECT active_revision FROM sources").fetchall() == [
+        ("v1",)
+    ]
+    assert database.execute("SELECT * FROM definitions").fetchall() == []
+    with pytest.raises(SchemaAlreadyApplied):
+        migrate_definitions(database)
 
 
 def test_the_vector_index_is_built_on_the_bits(database):

@@ -7,11 +7,11 @@ a chunk cannot tell on its own whether its source names an artifact.
 because over HTTP they arrive as somebody else's JSON.
 """
 
-from typing import Any, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import BaseModel, Field, SerializeAsAny, model_validator
 
-from juena_rag.schema.models import Chunk, SourceMetadata
+from juena_rag.schema.models import Chunk, CodeDefinition, SourceMetadata
 from juena_rag.schema.registry import chunk_class, parse_chunk
 
 
@@ -44,6 +44,7 @@ class ChunkBatch(BaseModel):
     #: type, so a plain ``list[Chunk]`` would silently drop every
     #: category-specific field on the way to the database.
     chunks: list[SerializeAsAny[Chunk]]
+    definitions: list[CodeDefinition] = Field(default_factory=list)
 
     mode: Literal["replace", "upsert"] = "replace"
 
@@ -95,6 +96,14 @@ class ChunkBatch(BaseModel):
                 "to remove a source deliberately"
             )
 
+        if self.definitions:
+            files = {(chunk.source_uri, chunk.language) for chunk in self.chunks}
+            if self.source.category != "code" or any(
+                (item.source_uri, item.language) not in files
+                for item in self.definitions
+            ):
+                raise ValueError("Definitions must belong to code files in this batch")
+
         for index, chunk in enumerate(self.chunks):
             refs: list[str] = getattr(chunk, "doc_item_refs", None) or []
             pages: list[int] = getattr(chunk, "pages", None) or []
@@ -122,6 +131,20 @@ class ChunkBatch(BaseModel):
                 )
 
         return self
+
+
+class DefinitionsRequest(BaseModel):
+    """Bounded, exact name lookup within explicitly selected repositories."""
+
+    model_config = {"extra": "forbid"}
+
+    names: list[
+        Annotated[str, Field(min_length=1, max_length=512, pattern=r"^[^\x00]+$")]
+    ] = Field(min_length=1, max_length=8)
+    sources: list[
+        Annotated[str, Field(min_length=1, max_length=256, pattern=r"^[^\x00]+$")]
+    ] = Field(min_length=1, max_length=32)
+    limit: int = Field(default=50, ge=1, le=100)
 
 
 class SearchRequest(BaseModel):

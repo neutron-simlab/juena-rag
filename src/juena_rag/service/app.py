@@ -1,4 +1,4 @@
-"""The endpoints: five of them, each one call to a `Store` method.
+"""The endpoints, each one call to a `Store` method.
 
 Needs the ``[serve]`` extra. Each handler reads the request, calls exactly one
 ``Store`` method and returns its result, so a question asked over the network
@@ -11,8 +11,8 @@ from contextlib import asynccontextmanager
 import anyio.to_thread
 
 from juena_rag import __version__
-from juena_rag.schema.boundary import SearchRequest
-from juena_rag.schema.models import SearchResult, SourceRow
+from juena_rag.schema.boundary import DefinitionsRequest, SearchRequest
+from juena_rag.schema.models import DefinitionHit, SearchResult, SourceRow
 from juena_rag.store.base import API_PREFIX, SourceNotFound, StoreStatus
 from juena_rag.store.pgvector import Store
 
@@ -74,6 +74,13 @@ def create_app(store: Store, *, max_concurrency: int | None = None) -> FastAPI:
         app.add_exception_handler(error_class, _refuse_with(status_code))
 
     router = APIRouter(prefix=API_PREFIX)
+
+    @router.post("/definitions")
+    def definitions(request: DefinitionsRequest) -> list[DefinitionHit]:
+        """Look up exact declaration names in the selected active revisions."""
+        return store.definitions(
+            request.names, sources=request.sources, limit=request.limit
+        )
 
     @router.post("/search")
     def search(request: SearchRequest) -> SearchResult:

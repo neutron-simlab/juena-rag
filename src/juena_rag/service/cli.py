@@ -1,10 +1,11 @@
-"""The ``juena-rag`` command: ``serve`` the HTTP service, or ``ingest-repo``.
+"""Serve, import repositories, or populate the definition index.
 
     juena-rag serve --host 0.0.0.0
     juena-rag ingest-repo sampledb --config repositories.yaml --dry-run
+    juena-rag backfill-definitions sampledb --cache-dir data/repos
 
 Nothing heavy is imported at the top, so ``juena-rag --help`` still answers on the
-base install where neither FastAPI nor psycopg is present. Neither subcommand
+base install where neither FastAPI nor psycopg is present. No subcommand
 reads a ``.env`` file -- the package never reads files for its settings. From a
 clone, ``set -a; source .env; set +a`` exports it first; ``uv run --env-file``
 would not expand the ``${POSTGRES_PORT:-5433}`` references that file uses.
@@ -89,13 +90,61 @@ def main(argv: list[str] | None = None) -> int:
         help="only the first N files, for a cheap smoke test against the real model",
     )
 
+    backfill = subcommands.add_parser(
+        "backfill-definitions",
+        help="populate definitions from indexed Git commits without embedding",
+    )
+    backfill.add_argument("repositories", nargs="+", help="indexed repository IDs")
+    backfill.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=DEFAULT_CACHE_DIR,
+        help="where the local clones live (default: %(default)s)",
+    )
+
     arguments = parser.parse_args(argv)
 
+    if arguments.command == "backfill-definitions":
+        return _backfill(arguments)
     if arguments.command == "ingest-repo":
         return _ingest(arguments)
     return _serve(
         host=arguments.host, port=arguments.port, log_level=arguments.log_level
     )
+
+
+def _backfill(arguments: argparse.Namespace) -> int:
+    """Rebuild the definition index one repository at a time."""
+    import os
+
+    try:
+        import psycopg
+
+        from juena_rag.ingest.code.definitions import backfill_definitions
+    except ImportError as error:
+        print(f"Backfill needs juena-rag[store]: {error}", file=sys.stderr)
+        return 1
+    dsn = os.environ.get("JUENA_RAG_DSN")
+    if not dsn:
+        print("JUENA_RAG_DSN is not set", file=sys.stderr)
+        return 2
+    try:
+        with psycopg.connect(dsn, autocommit=True) as connection:
+            if (
+                connection.execute("SELECT to_regclass('definitions')").fetchone()[0]
+                is None
+            ):
+                print("Run migrate_definitions() before backfilling", file=sys.stderr)
+                return 2
+            for repository in arguments.repositories:
+                count = backfill_definitions(
+                    connection, repository, arguments.cache_dir
+                )
+                print(f"{repository}: {count} definitions")
+    except (ValueError, OSError, psycopg.Error) as error:
+        print(error, file=sys.stderr)
+        return 1
+    return 0
 
 
 def _ingest(arguments: argparse.Namespace) -> int:

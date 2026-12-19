@@ -32,8 +32,14 @@ class VectorExtensionMissing(SchemaError):
     """The database has no ``vector`` extension, and creating it was not asked for."""
 
 
+def _definitions_ddl() -> str:
+    return (
+        files("juena_rag.store").joinpath("definitions.sql").read_text(encoding="utf-8")
+    )
+
+
 def read_ddl() -> str:
-    """Read ``ddl.sql`` as it ships.
+    """Read the complete schema for a new database.
 
     Read through :mod:`importlib.resources` rather than by path, so it also works
     from an installed wheel where the file is not next to a directory listing.
@@ -41,7 +47,33 @@ def read_ddl() -> str:
     Returns:
         The SQL text, placeholder and all.
     """
-    return files("juena_rag.store").joinpath("ddl.sql").read_text(encoding="utf-8")
+    base = files("juena_rag.store").joinpath("ddl.sql").read_text(encoding="utf-8")
+    return base + "\n" + _definitions_ddl()
+
+
+def migrate_definitions(connection: "Connection[Any]") -> None:
+    """Add the definition index to an existing corpus without changing its rows.
+
+    Run once before ``backfill-definitions`` on an existing database.
+
+    Args:
+        connection: An open connection to the existing RAG schema.
+
+    Raises:
+        SchemaAlreadyApplied: The definition table already exists.
+        SchemaError: The original schema is incomplete.
+    """
+    with connection.transaction():
+        existing = _existing_tables(connection)
+        if "definitions" in existing:
+            raise SchemaAlreadyApplied("definitions already exists")
+        if existing != ["sources", "chunks"]:
+            raise SchemaError("Expected an existing sources and chunks schema")
+        connection.execute("SELECT source_id, active_revision FROM sources LIMIT 0")
+        connection.execute(
+            "SELECT source_id, source_revision, source_uri FROM chunks LIMIT 0"
+        )
+        connection.execute(_definitions_ddl())
 
 
 def render_ddl(dimension: int) -> str:
@@ -100,7 +132,7 @@ def apply_ddl(
     Raises:
         VectorExtensionMissing: If the extension is missing and
             ``create_extension`` is off.
-        SchemaAlreadyApplied: If either table already exists.
+        SchemaAlreadyApplied: If any table already exists.
     """
     with connection.transaction():
         if create_extension:
@@ -135,11 +167,13 @@ def _has_vector_extension(connection: "Connection[Any]") -> bool:
 
 
 def _existing_tables(connection: "Connection[Any]") -> list[str]:
-    """Which of our two tables are already visible on the search path?"""
+    """Which of our tables are already visible on the search path?"""
     row = connection.execute(
-        "SELECT to_regclass('sources'), to_regclass('chunks')"
+        "SELECT to_regclass('sources'), to_regclass('chunks'), to_regclass('definitions')"
     ).fetchone()
-    assert row is not None  # a two-column SELECT always returns exactly one row
+    assert row is not None
     return [
-        name for name, found in zip(("sources", "chunks"), row, strict=True) if found
+        name
+        for name, found in zip(("sources", "chunks", "definitions"), row, strict=True)
+        if found
     ]

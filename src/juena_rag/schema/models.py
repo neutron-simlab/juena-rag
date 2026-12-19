@@ -28,6 +28,31 @@ from juena_rag.schema.vocabulary import (
 # --------------------------------------------------------------------------- #
 
 
+class CodeDefinition(BaseModel):
+    """A declaration in a repository file, with one-based inclusive lines."""
+
+    model_config = {"extra": "forbid"}
+
+    source_uri: str = Field(min_length=1)
+    language: str = Field(min_length=1)
+    dotted: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    start_line: int = Field(ge=1)
+    end_line: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def _valid_range(self) -> Self:
+        check_range(self.start_line, self.end_line, "start_line", "end_line")
+        return self
+
+
+class DefinitionHit(CodeDefinition):
+    """A declaration at the source's active revision."""
+
+    source_id: str
+    revision: str
+
+
 class SourceMetadata(BaseModel):
     """One document, one revision, and the file it was parsed from."""
 

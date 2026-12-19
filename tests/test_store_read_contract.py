@@ -23,6 +23,8 @@ from juena_rag import (
     SearchResult,
     SourceRow,
 )
+from juena_rag.ingest.code.definitions import code_definitions
+from juena_rag.parsers import outline
 from juena_rag.service.app import create_app
 from juena_rag.store.base import StoreError, StoreStatus
 from juena_rag.store.http import HttpStore
@@ -167,6 +169,48 @@ def test_exact_definitions_are_scoped_ordered_and_revision_safe(store, any_store
     assert any_store.definitions(["updated"], sources=scope) == []
     store.delete_source("other")
     assert any_store.definitions(["step"], sources=["other"]) == []
+
+
+#: The same Fortran routine spelled two ways, and a Python class. `a.f90` sorts
+#: first, so only the ranking can put the exact spelling ahead of it.
+SOURCE_FILES = {
+    "a.f90": ("fortran", "FUNCTION DNRM2(n)\n  DNRM2 = 0\nEND FUNCTION DNRM2\n"),
+    "b.f90": (
+        "fortran",
+        "MODULE Lmfit\nCONTAINS\n  SUBROUTINE dnrm2(n)\n"
+        "  END SUBROUTINE dnrm2\nEND MODULE Lmfit\n",
+    ),
+    "shapes.py": ("python", "class Sphere:\n    pass\n"),
+}
+
+
+def test_fortran_names_match_in_any_letter_case(store, any_store):
+    """Fortran ignores letter case, so ``dnrm2`` also finds ``DNRM2``.
+
+    The exact spelling still comes first, and Python stays case-sensitive.
+    """
+    definitions = []
+    for path, (language, text) in SOURCE_FILES.items():
+        definitions += code_definitions(path, language, outline(language, text))
+    store.replace_source(
+        ChunkBatch(
+            source=a_source(source_id="sample", revision="v1", category="code"),
+            chunks=[
+                CodeChunk(text=text, source_uri=path, language=language)
+                for path, (language, text) in SOURCE_FILES.items()
+            ],
+            definitions=definitions,
+        )
+    )
+
+    def found(*names):
+        hits = any_store.definitions(list(names), sources=["sample"])
+        return [hit.dotted for hit in hits]
+
+    assert found("dnrm2") == ["Lmfit.dnrm2", "DNRM2"]
+    assert found("LMFIT.DNRM2", "Dnrm2") == ["Lmfit.dnrm2", "DNRM2"]
+    assert found("sphere") == []
+    assert found("Sphere") == ["Sphere"]
 
 
 def test_failed_definition_write_rolls_back_the_source(store, database):

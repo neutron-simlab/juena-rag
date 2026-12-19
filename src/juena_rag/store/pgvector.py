@@ -337,8 +337,11 @@ class Store:
     ) -> list[DefinitionHit]:
         """Find exact names in the active repository revisions without embedding.
 
+        Fortran ignores letter case, so its declarations also match in any case;
+        the exact spelling still ranks first. Other languages match exactly.
+
         Args:
-            names: Case-sensitive bare or fully qualified names, in preference order.
+            names: Bare or fully qualified names, in preference order.
             sources: Repository IDs to search.
             limit: Maximum number of declarations to return across all sources.
 
@@ -346,22 +349,33 @@ class Store:
             Matching file and line ranges, with full-name matches first.
         """
         request = DefinitionsRequest(names=names, sources=sources, limit=limit)
+        params = request.model_dump()
+        params["lowered"] = [name.lower() for name in request.names]
         with (
             self._pool.connection() as connection,
             connection.cursor(row_factory=dict_row) as cursor,
         ):
+            # No index covers lower(); scanning one repository's rows costs
+            # about 3 ms on the largest one, so none is added.
             cursor.execute(
                 """SELECT d.source_id, d.source_revision AS revision, d.source_uri,
                           d.language, d.dotted, d.name, d.start_line, d.end_line
                    FROM definitions d JOIN sources s ON s.source_id = d.source_id
                        AND s.active_revision = d.source_revision
                    WHERE d.source_id = ANY(%(sources)s)
-                     AND (d.dotted = ANY(%(names)s) OR d.name = ANY(%(names)s))
+                     AND (d.dotted = ANY(%(names)s) OR d.name = ANY(%(names)s)
+                          OR (d.language = 'fortran'
+                              AND (lower(d.dotted) = ANY(%(lowered)s)
+                                   OR lower(d.name) = ANY(%(lowered)s))))
                    ORDER BY array_position(%(names)s::text[], d.dotted) NULLS LAST,
                             array_position(%(names)s::text[], d.name) NULLS LAST,
+                            array_position(%(lowered)s::text[], lower(d.dotted))
+                                NULLS LAST,
+                            array_position(%(lowered)s::text[], lower(d.name))
+                                NULLS LAST,
                             d.source_id, d.source_uri, d.start_line, d.end_line, d.dotted
                    LIMIT %(limit)s""",
-                request.model_dump(),
+                params,
             )
             return [DefinitionHit.model_validate(row) for row in cursor.fetchall()]
 

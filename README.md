@@ -209,6 +209,46 @@ health endpoint is `http://127.0.0.1:8000/v1/health`.
 Stop the service with Ctrl+C. `docker compose down` stops the database while
 keeping the stored collection.
 
+### 5. Serve the code repositories to agents (optional)
+
+codes-mcp gives MCP clients such as Claude Code, or your own agents, three
+read-only tools over the code repositories in the collection: `resolve-repo-id`,
+`query-repo` and `read-file`. Only sources stored as `code` are reachable, and
+every excerpt is read from git at the commit that was indexed. Anything ingested
+as `code` is therefore readable by every key holder and by the models their
+agents use.
+
+Turn it on by pointing the service at the clones `ingest-repo` keeps. It needs
+the `api_keys` table (see above):
+
+```bash
+JUENA_RAG_REPO_DIR=data/repos \
+JUENA_RAG_REPO_CONFIG=use-cases/code-repository/repositories.yaml \
+  uv run --extra serve --extra ingest juena-rag serve --port 8000
+```
+
+Then connect a client with a personal key:
+
+```bash
+claude mcp add --transport http juena http://127.0.0.1:8000/codes-mcp --header "Authorization: Bearer juena_k_…"
+```
+
+Register it as `juena`, as above, and ask with "use juena", for example *Where
+is the sphere function defined in jscatter's bodies.py? Use juena.* The server
+tells clients to use its tools on that phrase and to cite path, lines and
+revision, the way "use context7" works. The phrase is an instruction to the
+model, not a command: whether an agent follows it depends on its client and
+model. To have an agent reach for it without the phrase, add a line to its
+instructions, such as your project's `CLAUDE.md`: *For questions about JCNS
+scientific code, use the juena tools.*
+
+Each key may make `JUENA_RAG_MCP_CALLS_PER_MINUTE` tool calls a minute (60 by
+default), counted per process, so run a single worker. A revoked or expired key
+stops working on its next call. codes-mcp answers only to `localhost` and the
+names in `JUENA_RAG_MCP_ALLOWED_HOSTS`: behind a gateway, list the name clients
+use. Each call writes one line to stderr with the key's id, never the key.
+Without `JUENA_RAG_REPO_DIR` the service serves `/v1` alone, exactly as before.
+
 ## Bring your project's material
 
 For **code repositories**, keep a repository configuration in your own project

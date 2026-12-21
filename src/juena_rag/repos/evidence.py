@@ -30,7 +30,7 @@ caller acts on differently:
 import re
 from pathlib import Path, PurePosixPath
 
-from juena_rag.repos.calls import call_candidates
+from juena_rag.repos.calls import Targets, call_candidates
 from juena_rag.repos.declarations import (
     IDENTIFIER,
     LANGUAGES,
@@ -70,6 +70,14 @@ MAX_LINES = 500
 MAX_LINE_CHARS = 2000
 
 MAX_REPOSITORIES = 50
+
+
+class BadArgument(ValueError):
+    """A malformed argument. Its message is written for the caller to read.
+
+    Only this, of all ``ValueError``s, says something safe to pass on: one from
+    the embedder, the database or a parser may carry internal details.
+    """
 
 
 class _Moved(Exception):
@@ -200,19 +208,19 @@ def query_repo(
         ``{"repo_id", "revision", "status", "truncated", "evidence"}``.
 
     Raises:
-        ValueError: If an argument is malformed.
+        BadArgument: If an argument is malformed.
     """
     if intent not in INTENTS:
-        raise ValueError(f"intent must be one of {', '.join(INTENTS)}")
+        raise BadArgument(f"intent must be one of {', '.join(INTENTS)}")
     query = query.strip()
     if not query or len(query) > MAX_QUERY_CHARS:
-        raise ValueError(f"query must be 1 to {MAX_QUERY_CHARS} characters")
+        raise BadArgument(f"query must be 1 to {MAX_QUERY_CHARS} characters")
     symbol = symbol.strip()
     # Older prompts put the name alone in the question, e.g. "Job.step".
     if not symbol and IDENTIFIER.fullmatch(query):
         symbol = query
     if symbol and (len(symbol) > MAX_SYMBOL_CHARS or not IDENTIFIER.fullmatch(symbol)):
-        raise ValueError("symbol must be one name such as Job.step, or empty")
+        raise BadArgument("symbol must be one name such as Job.step, or empty")
 
     status, revision, source = _open(store, clones, repo_id)
     answer = {
@@ -257,6 +265,8 @@ class _Request:
         self.repo_id = repo_id
         self.query = query
         self._hits: list[SearchHit] | None = None
+        # Imports followed for `calls`, shared by the exact and the search pass.
+        self.targets = Targets()
 
     def hits(self) -> list[SearchHit]:
         """The closest chunks at the pinned commit, searched on first use."""
@@ -314,7 +324,9 @@ def _gather(request: _Request, symbol: str, intent: str) -> tuple[list[dict], bo
     if symbol and len(hits) == 1 and named:
         hit = hits[0]
         if calls:
-            found, cut = call_candidates(source, repo_id, named, query, symbol)
+            found, cut = call_candidates(
+                source, repo_id, named, query, symbol, request.targets
+            )
             if (
                 found
                 and hit.dotted == symbol
@@ -332,7 +344,9 @@ def _gather(request: _Request, symbol: str, intent: str) -> tuple[list[dict], bo
     related = _code_files(request, languages)
     files, files_cut = _files_to_read(named, related, query)
     if calls:
-        found, cut = call_candidates(source, repo_id, files, query, symbol)
+        found, cut = call_candidates(
+            source, repo_id, files, query, symbol, request.targets
+        )
     else:
         found, cut = definition_candidates(source, repo_id, files, query, symbol)
     if intent == "auto" and not found:
@@ -503,10 +517,10 @@ def read_file(
         ``ok`` with empty content and no line range.
 
     Raises:
-        ValueError: If ``offset`` or ``limit`` is out of range.
+        BadArgument: If ``offset`` or ``limit`` is out of range.
     """
     if offset < 0 or limit < 1:
-        raise ValueError("offset must be 0 or more, and limit 1 or more")
+        raise BadArgument("offset must be 0 or more, and limit 1 or more")
     answer: dict = {
         "path": file_path,
         "revision": None,

@@ -24,6 +24,11 @@ DEFAULT_POOL_MAX_SIZE = 4
 #: four concurrent searches while the pool sat idle.
 DEFAULT_MAX_CONCURRENCY = 40
 
+#: codes-mcp tool calls one key may make in a minute. Generous on purpose: the
+#: limit protects the shared embedding quota from a runaway agent loop, and is
+#: to be set from a week of logs (decision D4 in the codes-mcp plan).
+DEFAULT_MCP_CALLS_PER_MINUTE = 60
+
 
 @dataclass(frozen=True)
 class ServiceSettings:
@@ -40,6 +45,17 @@ class ServiceSettings:
         rerank_candidates: How many of the closest chunks the reranker re-reads,
             for a search that asks for reranking. The reranking model itself is
             ``BLABLADOR_RERANK_MODEL``.
+        repo_dir: The directory holding one clone per code repository, as
+            ``ingest-repo --cache-dir`` leaves them. Setting it turns codes-mcp on
+            at ``/codes-mcp``; unset, the service is ``/v1`` alone.
+        repo_config: A ``repositories.yaml`` whose descriptions codes-mcp lists.
+            Optional; it never adds a repository.
+        mcp_calls_per_minute: codes-mcp tool calls one key may make in a minute.
+            Counted per process: run one worker, or each multiplies the allowance.
+        mcp_allowed_hosts: Host names codes-mcp answers to besides localhost,
+            such as the gateway's public name. Any other Host gets 421.
+        mcp_allowed_origins: Browser origins codes-mcp trusts besides the
+            request's own and localhost. Any other Origin gets 403.
     """
 
     dsn: str
@@ -49,6 +65,19 @@ class ServiceSettings:
     max_concurrency: int = DEFAULT_MAX_CONCURRENCY
 
     rerank_candidates: int = DEFAULT_RERANK_CANDIDATES
+
+    repo_dir: str | None = None
+    repo_config: str | None = None
+    mcp_calls_per_minute: int = DEFAULT_MCP_CALLS_PER_MINUTE
+    mcp_allowed_hosts: tuple[str, ...] = ()
+    mcp_allowed_origins: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.mcp_calls_per_minute < 1:
+            raise ValueError(
+                "JUENA_RAG_MCP_CALLS_PER_MINUTE is "
+                f"{self.mcp_calls_per_minute}; it must be 1 or more"
+            )
 
     @classmethod
     def from_env(cls, **overrides: object) -> "ServiceSettings":
@@ -61,7 +90,8 @@ class ServiceSettings:
             The settings.
 
         Raises:
-            ValueError: If no DSN is set, or a number is not a whole number.
+            ValueError: If no DSN is set, a number is not a whole number, or the
+                codes-mcp call limit is below 1.
         """
         settings: dict[str, object] = {}
 
@@ -70,10 +100,26 @@ class ServiceSettings:
             settings["dsn"] = dsn
 
         for field, variable in (
+            ("repo_dir", "JUENA_RAG_REPO_DIR"),
+            ("repo_config", "JUENA_RAG_REPO_CONFIG"),
+        ):
+            raw = os.getenv(variable, "").strip()
+            if raw:
+                settings[field] = raw
+
+        for field, variable in (
+            ("mcp_allowed_hosts", "JUENA_RAG_MCP_ALLOWED_HOSTS"),
+            ("mcp_allowed_origins", "JUENA_RAG_MCP_ALLOWED_ORIGINS"),
+        ):
+            names = os.getenv(variable, "").split(",")
+            settings[field] = tuple(name.strip() for name in names if name.strip())
+
+        for field, variable in (
             ("pool_min_size", "JUENA_RAG_POOL_MIN_SIZE"),
             ("pool_max_size", "JUENA_RAG_POOL_MAX_SIZE"),
             ("max_concurrency", "JUENA_RAG_MAX_CONCURRENCY"),
             ("rerank_candidates", "JUENA_RAG_RERANK_CANDIDATES"),
+            ("mcp_calls_per_minute", "JUENA_RAG_MCP_CALLS_PER_MINUTE"),
         ):
             raw = os.getenv(variable, "").strip()
             if not raw:

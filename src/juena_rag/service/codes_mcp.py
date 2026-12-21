@@ -1,0 +1,506 @@
+"""codes-mcp: the indexed code repositories over MCP, for institute members' agents.
+
+Needs the ``[serve]`` extra. Three read-only tools -- ``resolve-repo-id``,
+``query-repo`` and ``read-file`` -- answer from
+:class:`~juena_rag.store.code.CodeStore`, so nothing but active code sources is
+ever reachable, and from git at the indexed commit through
+:mod:`juena_rag.repos.evidence`.
+
+Every request carries a personal key (``Authorization: Bearer juena_k_…``),
+checked against ``api_keys`` on each HTTP request, so a revoked key stops
+working on its next call. What this module adds around the evidence functions:
+
+- a per-key budget of tool calls, charged before any embedding or git work;
+- a byte budget per answer, cutting the lowest-ranked part and saying so;
+- one log line per call -- key id, tool, outcome, duration -- and never the key;
+- error details masked: a caller sees our own refusals, never a stack trace,
+  a DSN or a path;
+- Host and Origin checked on every request, before the key is looked up.
+"""
+
+import json
+import logging
+import sys
+import threading
+import time
+import traceback
+from collections import deque
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Annotated, Any, Literal
+
+import anyio.to_thread
+from pydantic import Field
+from starlette.middleware import Middleware
+from starlette.responses import PlainTextResponse
+
+from juena_rag.repos import evidence
+from juena_rag.store.code import CodeStore
+from juena_rag.store.keys import KeyRecord
+
+try:
+    from fastmcp import FastMCP
+    from fastmcp.exceptions import ToolError
+    from fastmcp.server.auth import AccessToken, TokenVerifier
+    from fastmcp.server.dependencies import get_access_token
+except ImportError:  # pragma: no cover - depends on the install, not the code
+    raise ImportError(
+        "codes-mcp needs FastMCP, which is not installed. "
+        "`pip install 'juena-rag[serve]'`."
+    ) from None
+
+#: Where codes-mcp is served: an exact route, not a mount, so ``/codes-mcp``
+#: answers directly instead of redirecting to ``/codes-mcp/``.
+PATH = "/codes-mcp"
+
+#: Serialised bytes of one answer (decision D9 for ``query-repo``).
+QUERY_REPO_MAX_BYTES = 16 * 1024
+READ_FILE_MAX_BYTES = 32 * 1024
+RESOLVE_MAX_BYTES = 16 * 1024
+
+#: Longest ``name`` that ``resolve-repo-id`` accepts.
+MAX_NAME_CHARS = 200
+
+#: What a caller sees when a call fails for a reason of ours: never the reason.
+FAILED = "codes-mcp could not answer this call. Try again later."
+
+#: The 503 body when keys cannot be checked at all, e.g. the database is down.
+KEYS_UNAVAILABLE = "codes-mcp cannot check keys right now. Try again later."
+
+logger = logging.getLogger("juena_rag.codes_mcp")
+
+INSTRUCTIONS = """\
+JüNA (juena): the JCNS scientific software repositories JüNA indexes, read from git at
+the commit they were indexed at.
+
+Use these tools when the user says "use juena" or "use JüNA", or asks how one of these
+repositories implements, declares or calls something. Answer from the evidence they
+return, and cite its path, lines and revision; do not answer such questions from memory.
+If the evidence is insufficient, say what could not be established. Never invent a
+declaration, call target or citation.
+
+1. resolve-repo-id lists the repositories; pass the name you know, or describe what
+   you look for.
+2. query-repo gathers evidence from one repository: declarations, direct Python calls,
+   or excerpts by meaning. Pass `symbol` for an exact name, and `intent` when you know
+   what you want.
+3. read-file opens lines of a file; pass an evidence record's `path`, its
+   `start_line - 1` as `offset`, and the answer's `revision` as `expected_revision`.
+
+Every excerpt is read from git at `revision`. `status: retry` means the index moved:
+if read-file returns retry, repeat query-repo and use the new evidence and revision; if
+query-repo returns retry, repeat the query. `truncated: true` means something was left
+out.
+"""
+
+
+class KeyCheckUnavailable(Exception):
+    """Keys could not be checked; the request gets 503, not 401."""
+
+
+class _KeysUnavailableAs503:
+    """Answers 503 when the key check itself fails, instead of a 500 and a
+    traceback. Sits just outside FastMCP's authentication middleware, which
+    calls the check before any response has started."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await self.app(scope, receive, send)
+        except KeyCheckUnavailable:
+            await PlainTextResponse(KEYS_UNAVAILABLE, status_code=503)(
+                scope, receive, send
+            )
+
+
+class KeyVerifier(TokenVerifier):
+    """Checks a personal key on every HTTP request.
+
+    A wrong, expired or revoked key gets 401. A lookup that fails -- the
+    database down, say -- gets 503, and its log line names the error's type
+    and raising line only, since a database error's message can carry
+    connection details.
+
+    Args:
+        check: Looks a key up and returns its record, or None for an unknown,
+            malformed, expired or revoked key. Blocking: it runs in a worker
+            thread, off the event loop.
+    """
+
+    def __init__(self, check: Callable[[str], KeyRecord | None]) -> None:
+        super().__init__()
+        self._check = check
+
+    def get_middleware(self) -> list:
+        return [Middleware(_KeysUnavailableAs503), *super().get_middleware()]
+
+    async def verify_token(self, token: str) -> AccessToken | None:
+        try:
+            record = await anyio.to_thread.run_sync(self._check, token)
+        except Exception as error:  # noqa: BLE001 - logged without its message
+            logger.error("codes-mcp key check failed: error=%s", _where(error))
+            raise KeyCheckUnavailable from None
+        if record is None:
+            return None
+        return AccessToken(
+            # Not the key: this travels with the request, so it holds the id.
+            token=f"key:{record.key_id}",
+            client_id=record.key_id,
+            scopes=[],
+            expires_at=int(record.expires_at.timestamp()),
+        )
+
+
+class CallBudget:
+    """Tool calls per key in the last minute, kept in this process.
+
+    Args:
+        per_minute: How many calls one key may make in any 60 seconds.
+        clock: Seconds, for tests; :func:`time.monotonic` by default.
+    """
+
+    def __init__(
+        self, per_minute: int, clock: Callable[[], float] = time.monotonic
+    ) -> None:
+        if per_minute < 1:
+            raise ValueError("per_minute must be 1 or more")
+        self.per_minute = per_minute
+        self._clock = clock
+        self._calls: dict[str, deque[float]] = {}
+        self._lock = threading.Lock()
+
+    def charge(self, key_id: str) -> float:
+        """Count one call, if the key has budget left.
+
+        Returns:
+            0 if the call is allowed, else the seconds until it would be.
+        """
+        now = self._clock()
+        with self._lock:
+            calls = self._calls.setdefault(key_id, deque())
+            while calls and calls[0] <= now - 60:
+                calls.popleft()
+            if len(calls) >= self.per_minute:
+                return calls[0] + 60 - now
+            calls.append(now)
+            return 0.0
+
+
+def create_codes_mcp(
+    store: CodeStore,
+    clones: Path,
+    *,
+    check_key: Callable[[str], KeyRecord | None],
+    budget: CallBudget,
+    descriptions: dict[str, str] | None = None,
+) -> FastMCP:
+    """Build the codes-mcp server.
+
+    Args:
+        store: The code-only reader.
+        clones: The directory holding one clone per repository id.
+        check_key: Looks up a key; see :class:`KeyVerifier`.
+        budget: The per-key call budget.
+        descriptions: A description per repository id, from the deployment's
+            ``repositories.yaml``.
+
+    Returns:
+        The FastMCP server; serve it with :func:`codes_mcp_app`.
+    """
+    descriptions = dict(descriptions or {})
+    server = FastMCP(
+        "codes-mcp",
+        INSTRUCTIONS,
+        auth=KeyVerifier(check_key),
+        # Exceptions other than ToolError reach the caller as a bare
+        # "Error calling tool", never with their message.
+        mask_error_details=True,
+    )
+
+    def run(tool: str, work: Callable[[], dict]) -> dict:
+        token = get_access_token()
+        key_id = token.client_id if token is not None else "-"
+        started = time.monotonic()
+        outcome, detail = "error", ""
+        try:
+            wait = budget.charge(key_id)
+            if wait:
+                outcome = "limited"
+                raise ToolError(
+                    f"This key has made {budget.per_minute} calls in the last "
+                    f"minute; try again in {wait:.0f} s."
+                )
+            try:
+                answer = work()
+            except evidence.BadArgument as error:
+                # Our own argument checks: written for the caller to read.
+                outcome = "refused"
+                raise ToolError(str(error)) from None
+            except Exception as error:  # noqa: BLE001 - masked, never dropped
+                # Anything else -- the embedder, the database, a parser -- may
+                # carry a DSN, a path or a provider's message. Neither the
+                # caller nor the log gets that message: the log gets its type
+                # and where it was raised.
+                detail = f" error={_where(error)}"
+                raise ToolError(FAILED) from None
+            outcome = answer.get("status", "ok")
+            return answer
+        finally:
+            logger.log(
+                logging.ERROR if detail else logging.INFO,
+                "codes-mcp key=%s tool=%s outcome=%s ms=%d%s",
+                key_id,
+                tool,
+                outcome,
+                (time.monotonic() - started) * 1000,
+                detail,
+            )
+
+    read_only = {"readOnlyHint": True, "openWorldHint": False}
+
+    @server.tool(name="resolve-repo-id", annotations=read_only)
+    def resolve_repo_id(
+        query: Annotated[
+            str,
+            Field(
+                max_length=evidence.MAX_QUERY_CHARS,
+                description="What you are looking for, in words.",
+            ),
+        ] = "",
+        name: Annotated[
+            str,
+            Field(
+                max_length=MAX_NAME_CHARS,
+                description="A repository's name or id, as you know it.",
+            ),
+        ] = "",
+    ) -> dict:
+        """List JüNA's indexed code repositories, best matches first. Start here.
+
+        Returns {"repositories": [{"repo_id", "title", "description"}],
+        "truncated"}. Matching repositories come first, followed by related
+        ones. Check truncated before assuming the catalogue is complete.
+        """
+        return run(
+            "resolve-repo-id",
+            lambda: fit(
+                evidence.resolve_repo_id(
+                    store, query=query, name=name, descriptions=descriptions
+                ),
+                "repositories",
+                RESOLVE_MAX_BYTES,
+            ),
+        )
+
+    @server.tool(name="query-repo", annotations=read_only)
+    def query_repo(
+        repo_id: Annotated[
+            str, Field(max_length=200, description="From resolve-repo-id.")
+        ],
+        query: Annotated[
+            str,
+            Field(
+                max_length=evidence.MAX_QUERY_CHARS,
+                description="The question, in words.",
+            ),
+        ],
+        symbol: Annotated[
+            str,
+            Field(
+                max_length=evidence.MAX_SYMBOL_CHARS,
+                description="An exact name such as Job.step, or empty. For "
+                "intent=calls, the calling function.",
+            ),
+        ] = "",
+        intent: Annotated[
+            Literal["auto", "definition", "calls", "documentation"],
+            Field(
+                description="auto, definition (where is X declared), calls (what "
+                "does X call), or documentation.",
+            ),
+        ] = "auto",
+    ) -> dict:
+        """Gather checked evidence from one JüNA repository at its indexed commit.
+
+        Returns {"repo_id", "revision", "status", "truncated", "evidence"}.
+        status is ok, empty, retry (the index moved: repeat this query), missing_commit
+        or unknown_repo. Each evidence record has kind, checked, path,
+        start_line, end_line, excerpt and truncated.
+        """
+        return run(
+            "query-repo",
+            lambda: fit(
+                evidence.query_repo(
+                    store, clones, repo_id, query, symbol=symbol, intent=intent
+                ),
+                "evidence",
+                QUERY_REPO_MAX_BYTES,
+            ),
+        )
+
+    @server.tool(name="read-file", annotations=read_only)
+    def read_file(
+        file_path: Annotated[
+            str,
+            Field(
+                max_length=1024,
+                description="/repos/<repo_id>/<path>, as evidence gives it.",
+            ),
+        ],
+        offset: Annotated[
+            int, Field(ge=0, description="The first line, counted from 0.")
+        ] = 0,
+        limit: Annotated[
+            int,
+            Field(ge=1, le=evidence.MAX_LINES, description="How many lines."),
+        ] = 100,
+        expected_revision: Annotated[
+            str | None,
+            Field(
+                max_length=64,
+                description="The revision your evidence came from; retry if the "
+                "index has moved since.",
+            ),
+        ] = None,
+    ) -> dict:
+        """Numbered lines of one file in a JüNA repository, at its indexed commit.
+
+        Returns {"path", "revision", "status", "start_line", "end_line",
+        "total_lines", "truncated", "content"}. status is ok, retry (the
+        index moved: repeat query-repo and use its new evidence and revision),
+        not_found, too_large, out_of_range, missing_commit or unknown_repo.
+        """
+        return run(
+            "read-file",
+            lambda: fit_lines(
+                evidence.read_file(
+                    store,
+                    clones,
+                    file_path,
+                    offset=offset,
+                    limit=limit,
+                    expected_revision=expected_revision,
+                ),
+                READ_FILE_MAX_BYTES,
+            ),
+        )
+
+    return server
+
+
+def codes_mcp_app(
+    server: FastMCP,
+    *,
+    allowed_hosts: Sequence[str] = (),
+    allowed_origins: Sequence[str] = (),
+) -> Any:
+    """The ASGI app serving ``server`` at :data:`PATH`.
+
+    Stateless: each request stands alone, with its key checked again. Answers
+    are plain JSON, not event streams.
+
+    Host and Origin are checked strictly, before the key, as the MCP transport
+    asks: a Host other than localhost or ``allowed_hosts`` gets 421, and a
+    browser Origin other than the request's own, a localhost one or
+    ``allowed_origins`` gets 403.
+
+    Args:
+        server: From :func:`create_codes_mcp`.
+        allowed_hosts: The names clients reach the service by, such as the
+            gateway's public name. Patterns like ``*.example.org`` work.
+        allowed_origins: Browser origins to trust, such as
+            ``https://juena.example.org``. Clients that are not browsers send none.
+    """
+    return server.http_app(
+        path=PATH,
+        stateless_http=True,
+        json_response=True,
+        host_origin_protection=True,
+        allowed_hosts=list(allowed_hosts) or None,
+        allowed_origins=list(allowed_origins) or None,
+    )
+
+
+def log_calls_to_stderr() -> None:
+    """Send the per-call lines to stderr at INFO, once, whatever else is set up.
+
+    uvicorn configures only its own loggers, so without this the lines would
+    reach the root logger's WARNING threshold and vanish. Not propagated, so a
+    deployment that also configures the root logger gets each line once.
+    """
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    if not any(getattr(h, "_codes_mcp", False) for h in logger.handlers):
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter("%(levelname)s:     %(message)s"))
+        handler._codes_mcp = True  # type: ignore[attr-defined]
+        logger.addHandler(handler)
+
+
+def _where(error: BaseException) -> str:
+    """An error's type and the line that raised it, without its message."""
+    frames = traceback.extract_tb(error.__traceback__)
+    if not frames:
+        return type(error).__name__
+    last = frames[-1]
+    return f"{type(error).__name__}@{Path(last.filename).name}:{last.lineno}"
+
+
+def _size(answer: dict) -> int:
+    return len(json.dumps(answer, ensure_ascii=False).encode("utf-8"))
+
+
+def fit(answer: dict, key: str, limit: int) -> dict:
+    """Keep the highest-ranked items of ``answer[key]`` that fit ``limit``.
+
+    Items are tried in rank order and each one that would overflow is skipped,
+    so one oversized record does not take the smaller ones after it along. An
+    excerpt is never shortened, which could cut its match out. Sets
+    ``truncated`` when anything is left out, and an answer left with no items
+    and ``status`` ``ok`` becomes ``empty``.
+    """
+    if _size(answer) <= limit:
+        return answer
+    kept: list = []
+    trimmed = answer | {key: kept, "truncated": True}
+    budget = limit - _size(trimmed)
+    for item in answer.get(key) or []:
+        # Each further item costs its own JSON and one ", " separator.
+        cost = _size(item) + (2 if kept else 0)
+        if cost <= budget:
+            kept.append(item)
+            budget -= cost
+    if not kept and trimmed.get("status") == "ok":
+        trimmed["status"] = "empty"
+    return trimmed
+
+
+def fit_lines(answer: dict, limit: int) -> dict:
+    """Keep the most lines of ``read-file``'s content that fit ``limit``.
+
+    A binary search over how many lines to keep, so a large file is encoded
+    about a dozen times, not once per dropped line. At least the first line is
+    kept: one line of at most ``MAX_LINE_CHARS`` always fits.
+    """
+    content = answer.get("content")
+    if not content or _size(answer) <= limit:
+        return answer
+    lines = content.split("\n")
+
+    def keep(count: int) -> dict:
+        return answer | {
+            "content": "\n".join(lines[:count]),
+            "end_line": answer["start_line"] + count - 1,
+            "truncated": True,
+        }
+
+    low, high = 1, len(lines) - 1  # `low` always fits; `len(lines)` does not.
+    while low < high:
+        middle = (low + high + 1) // 2
+        if _size(keep(middle)) <= limit:
+            low = middle
+        else:
+            high = middle - 1
+    return keep(low)

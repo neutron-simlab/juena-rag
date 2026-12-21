@@ -374,9 +374,97 @@ def _serve(*, host: str, port: int, log_level: str) -> int:
             f"{settings.max_concurrency} requests at a time",
             flush=True,
         )
-        application = create_app(store, max_concurrency=settings.max_concurrency)
+        codes_mcp = None
+        if settings.repo_dir:
+            codes_mcp = _codes_mcp(store, settings)
+            if codes_mcp is None:
+                return 2
+        application = create_app(
+            store, max_concurrency=settings.max_concurrency, codes_mcp=codes_mcp
+        )
         uvicorn.run(application, host=host, port=port, log_level=log_level)
     return 0
+
+
+def _codes_mcp(store, settings):
+    """codes-mcp's app, or None after printing why it cannot be served."""
+    from functools import partial
+
+    from juena_rag.service.codes_mcp import (
+        PATH,
+        CallBudget,
+        codes_mcp_app,
+        create_codes_mcp,
+        log_calls_to_stderr,
+    )
+    from juena_rag.store.code import CodeStore
+    from juena_rag.store.keys import authenticate_in, has_key_table
+
+    clones = Path(settings.repo_dir)
+    if not clones.is_dir():
+        print(f"JUENA_RAG_REPO_DIR {clones} is not a directory", file=sys.stderr)
+        return None
+    if not has_key_table(store):
+        print(
+            "codes-mcp needs the api_keys table: run migrate_api_keys() first",
+            file=sys.stderr,
+        )
+        return None
+    descriptions: dict[str, str] = {}
+    if settings.repo_config:
+        import yaml
+
+        from juena_rag.ingest.code.repository import load_repositories
+
+        try:
+            repositories = load_repositories(Path(settings.repo_config))
+        # A missing file, bad YAML, or entries of the wrong shape.
+        except (
+            OSError,
+            ValueError,
+            LookupError,
+            TypeError,
+            AttributeError,
+            yaml.YAMLError,
+        ) as error:
+            print(
+                f"JUENA_RAG_REPO_CONFIG {settings.repo_config} cannot be read: {error}",
+                file=sys.stderr,
+            )
+            return None
+        # `description:` with nothing after it is YAML's null: no description.
+        descriptions = {
+            repo_id: "" if config.description is None else config.description
+            for repo_id, config in repositories.items()
+        }
+        for repo_id, description in descriptions.items():
+            if not isinstance(description, str):
+                print(
+                    f"JUENA_RAG_REPO_CONFIG {settings.repo_config}: the description "
+                    f"of {repo_id!r} is not text",
+                    file=sys.stderr,
+                )
+                return None
+    server = create_codes_mcp(
+        CodeStore(store),
+        clones,
+        check_key=partial(authenticate_in, store),
+        budget=CallBudget(settings.mcp_calls_per_minute),
+        descriptions=descriptions,
+    )
+    log_calls_to_stderr()
+    hosts = ", ".join(("localhost", *settings.mcp_allowed_hosts))
+    print(
+        f"codes-mcp at {PATH}, clones in {clones}, "
+        f"{settings.mcp_calls_per_minute} calls a minute per key, "
+        f"answering to {hosts}",
+        flush=True,
+    )
+    return codes_mcp_app(
+        server,
+        allowed_hosts=settings.mcp_allowed_hosts,
+        allowed_origins=settings.mcp_allowed_origins,
+    )
 
 
 if __name__ == "__main__":  # pragma: no cover - the console script calls main()

@@ -23,6 +23,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:  # pragma: no cover - for type checkers only, never at runtime
     from psycopg import Connection
 
+    from juena_rag.store.pgvector import Store
+
 #: Every key starts with this, so a leaked one is recognisable in logs and scanners.
 KEY_PREFIX = "juena_k_"
 
@@ -213,3 +215,28 @@ def authenticate(connection: "Connection[Any]", key: str) -> KeyRecord | None:
         (record.key_id, TOUCH_INTERVAL),
     )
     return record
+
+
+def has_key_table(store: "Store") -> bool:
+    """Whether the store's database has the ``api_keys`` table.
+
+    Args:
+        store: An open store.
+    """
+    with store._pool.connection() as connection:
+        row = connection.execute("SELECT to_regclass('api_keys')").fetchone()
+    return row is not None and row[0] is not None
+
+
+def authenticate_in(store: "Store", key: str) -> KeyRecord | None:
+    """:func:`authenticate` on a connection borrowed from the store's pool.
+
+    The pool commits when the connection is returned, so the last-use time is
+    kept. Blocking: from async code, run it in a worker thread.
+
+    Args:
+        store: An open store.
+        key: The key as the client sent it.
+    """
+    with store._pool.connection() as connection:
+        return authenticate(connection, key)

@@ -109,6 +109,15 @@ dev = [
     "fastmcp==4.2.10",
     "pyyaml>=6.0",
 ]
+# A LangChain agent on codes-mcp: `tests/test_codes_mcp_agent.py` and
+# `use-cases/codes-mcp/agent.py`. Never part of the package: juena-rag serves MCP
+# and must not depend on an agent framework. Pinned to what juena-core locks, so
+# the demo runs the stack the chatbot runs. `uv run --group agent-demo ...`
+agent-demo = [
+    "langchain[mcp]==1.4.9",
+    "langchain-core==1.7.6",
+    "langchain-openai==1.6.2",
+]
 
 [build-system]
 requires = ["hatchling"]

@@ -240,7 +240,9 @@ revision, the way "use context7" works. The phrase is an instruction to the
 model, not a command: whether an agent follows it depends on its client and
 model. To have an agent reach for it without the phrase, add a line to its
 instructions, such as your project's `CLAUDE.md`: *For questions about JCNS
-scientific code, use the juena tools.*
+scientific code, use the juena tools.* For an agent of your own, see
+[use-cases/codes-mcp](use-cases/codes-mcp/README.md): a LangChain agent on the
+same endpoint.
 
 Each key may make `JUENA_RAG_MCP_CALLS_PER_MINUTE` tool calls a minute (60 by
 default), counted per process, so run a single worker. A revoked or expired key

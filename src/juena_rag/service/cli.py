@@ -1,8 +1,9 @@
-"""Serve, import repositories, or populate the definition index.
+"""Serve, import repositories, populate the definition index, or manage API keys.
 
     juena-rag serve --host 0.0.0.0
     juena-rag ingest-repo sampledb --config repositories.yaml --dry-run
     juena-rag backfill-definitions sampledb --cache-dir data/repos
+    juena-rag keys issue --owner anna --name "laptop - Claude Code"
 
 Nothing heavy is imported at the top, so ``juena-rag --help`` still answers on the
 base install where neither FastAPI nor psycopg is present. No subcommand
@@ -12,14 +13,32 @@ would not expand the ``${POSTGRES_PORT:-5433}`` references that file uses.
 """
 
 import argparse
+import re
 import sys
 from pathlib import Path
+from typing import NoReturn
+
+from juena_rag.store.keys import KEY_PREFIX
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
 
 #: Where clones live, relative to wherever the command runs.
 DEFAULT_CACHE_DIR = Path("data/repos")
+
+# A key anywhere in a command line, e.g. one pasted with its `Authorization` header.
+_KEY_IN_TEXT = re.compile(re.escape(KEY_PREFIX) + r"\S*")
+
+
+class _Parser(argparse.ArgumentParser):
+    """An argument parser whose error messages never repeat an API key.
+
+    argparse quotes unexpected arguments back, so pasting ``Bearer <key>`` after
+    ``keys revoke`` would print the key. Subcommand parsers inherit this class.
+    """
+
+    def error(self, message: str) -> NoReturn:
+        super().error(_KEY_IN_TEXT.sub(KEY_PREFIX + "[redacted]", message))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -31,7 +50,7 @@ def main(argv: list[str] | None = None) -> int:
     Returns:
         The process's exit code.
     """
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="juena-rag", description="The JCNS knowledge base: serve it, or fill it."
     )
     subcommands = parser.add_subparsers(dest="command", required=True)
@@ -102,8 +121,34 @@ def main(argv: list[str] | None = None) -> int:
         help="where the local clones live (default: %(default)s)",
     )
 
+    keys = subcommands.add_parser(
+        "keys", help="issue, list and revoke personal API keys for codes-mcp"
+    )
+    key_commands = keys.add_subparsers(dest="key_command", required=True)
+    issue = key_commands.add_parser(
+        "issue", help="create a key and print it, the only time it is shown"
+    )
+    issue.add_argument("--owner", required=True, help="who the key belongs to")
+    issue.add_argument(
+        "--name", required=True, help='what the owner calls it, e.g. "laptop"'
+    )
+    issue.add_argument(
+        "--days",
+        type=_lifetime_days,
+        default=90,
+        help="days until it expires, 1 to 365 (default: %(default)s)",
+    )
+    listing = key_commands.add_parser(
+        "list", help="show keys, without the keys themselves"
+    )
+    listing.add_argument("--owner", help="only this owner's keys")
+    revoke = key_commands.add_parser("revoke", help="stop a key working at once")
+    revoke.add_argument("key_id", help="the id `keys list` shows")
+
     arguments = parser.parse_args(argv)
 
+    if arguments.command == "keys":
+        return _keys(arguments)
     if arguments.command == "backfill-definitions":
         return _backfill(arguments)
     if arguments.command == "ingest-repo":
@@ -145,6 +190,100 @@ def _backfill(arguments: argparse.Namespace) -> int:
         print(error, file=sys.stderr)
         return 1
     return 0
+
+
+def _lifetime_days(text: str) -> int:
+    """``--days``, checked before a timedelta is built from it."""
+    try:
+        days = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a whole number of days") from None
+    if not 1 <= days <= 365:
+        raise argparse.ArgumentTypeError("must be from 1 to 365")
+    return days
+
+
+def _keys(arguments: argparse.Namespace) -> int:
+    """Issue, list or revoke API keys, needing nothing but the database."""
+    import os
+    from datetime import timedelta
+
+    try:
+        import psycopg
+    except ImportError as error:
+        print(f"Managing keys needs juena-rag[store]: {error}", file=sys.stderr)
+        return 1
+    from juena_rag.store.keys import is_key_id, issue_key, list_keys, revoke_key
+
+    # Checked before connecting, and never echoed: what was pasted here may be a key.
+    if arguments.key_command == "revoke" and not is_key_id(arguments.key_id):
+        print(
+            "That is not a key id. `juena-rag keys list` shows the ids.",
+            file=sys.stderr,
+        )
+        return 2
+    dsn = os.environ.get("JUENA_RAG_DSN")
+    if not dsn:
+        print("JUENA_RAG_DSN is not set", file=sys.stderr)
+        return 2
+    try:
+        with psycopg.connect(dsn, autocommit=True) as connection:
+            if (
+                connection.execute("SELECT to_regclass('api_keys')").fetchone()[0]
+                is None
+            ):
+                print("Run migrate_api_keys() before managing keys", file=sys.stderr)
+                return 2
+            if arguments.key_command == "issue":
+                issued = issue_key(
+                    connection,
+                    owner=arguments.owner,
+                    name=arguments.name,
+                    lifetime=timedelta(days=arguments.days),
+                )
+                record = issued.record
+                print(issued.key)
+                print(
+                    f"Issued {record.key_id} to {record.owner} ({record.name}), "
+                    f"expiring {record.expires_at:%Y-%m-%d}. This is the only time "
+                    "the key is shown.",
+                    file=sys.stderr,
+                )
+                return 0
+            if arguments.key_command == "list":
+                now = connection.execute("SELECT statement_timestamp()").fetchone()[0]
+                for record in list_keys(connection, owner=arguments.owner):
+                    last_used = (
+                        f"{record.last_used_at:%Y-%m-%d}"
+                        if record.last_used_at
+                        else "-"
+                    )
+                    print(
+                        "\t".join(
+                            (
+                                record.key_id,
+                                record.display + "...",
+                                record.owner,
+                                record.name,
+                                f"{record.created_at:%Y-%m-%d}",
+                                f"{record.expires_at:%Y-%m-%d}",
+                                last_used,
+                                record.status(now),
+                            )
+                        )
+                    )
+                return 0
+            if revoke_key(connection, arguments.key_id):
+                print(f"Revoked {arguments.key_id}", file=sys.stderr)
+                return 0
+            print(f"No active key {arguments.key_id}", file=sys.stderr)
+            return 1
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return 2
+    except psycopg.Error as error:
+        print(error, file=sys.stderr)
+        return 1
 
 
 def _ingest(arguments: argparse.Namespace) -> int:

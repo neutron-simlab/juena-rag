@@ -15,6 +15,9 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers only, never at runtime
 #: pgvector's own ceiling for the ``vector`` type. Nothing here can raise it.
 MAX_DIMENSION = 16000
 
+#: Every table the DDL creates, in creation order.
+_TABLES = ("sources", "chunks", "definitions", "api_keys")
+
 #: The placeholder in ``ddl.sql``. A plain word rather than ``{}`` so the SQL can
 #: keep its own braces -- ``extra jsonb NOT NULL DEFAULT '{}'`` is one of them.
 DIMENSION_PLACEHOLDER = "<dim>"
@@ -38,6 +41,10 @@ def _definitions_ddl() -> str:
     )
 
 
+def _api_keys_ddl() -> str:
+    return files("juena_rag.store").joinpath("api_keys.sql").read_text(encoding="utf-8")
+
+
 def read_ddl() -> str:
     """Read the complete schema for a new database.
 
@@ -48,7 +55,7 @@ def read_ddl() -> str:
         The SQL text, placeholder and all.
     """
     base = files("juena_rag.store").joinpath("ddl.sql").read_text(encoding="utf-8")
-    return base + "\n" + _definitions_ddl()
+    return base + "\n" + _definitions_ddl() + "\n" + _api_keys_ddl()
 
 
 def migrate_definitions(connection: "Connection[Any]") -> None:
@@ -67,13 +74,35 @@ def migrate_definitions(connection: "Connection[Any]") -> None:
         existing = _existing_tables(connection)
         if "definitions" in existing:
             raise SchemaAlreadyApplied("definitions already exists")
-        if existing != ["sources", "chunks"]:
+        if not {"sources", "chunks"} <= set(existing):
             raise SchemaError("Expected an existing sources and chunks schema")
         connection.execute("SELECT source_id, active_revision FROM sources LIMIT 0")
         connection.execute(
             "SELECT source_id, source_revision, source_uri FROM chunks LIMIT 0"
         )
         connection.execute(_definitions_ddl())
+
+
+def migrate_api_keys(connection: "Connection[Any]") -> None:
+    """Add the API key table to an existing corpus without changing its rows.
+
+    Run once before issuing keys on a database created before the table existed.
+    Independent of :func:`migrate_definitions`: either may run first.
+
+    Args:
+        connection: An open connection to the existing RAG schema.
+
+    Raises:
+        SchemaAlreadyApplied: The key table already exists.
+        SchemaError: The original schema is incomplete.
+    """
+    with connection.transaction():
+        existing = _existing_tables(connection)
+        if "api_keys" in existing:
+            raise SchemaAlreadyApplied("api_keys already exists")
+        if not {"sources", "chunks"} <= set(existing):
+            raise SchemaError("Expected an existing sources and chunks schema")
+        connection.execute(_api_keys_ddl())
 
 
 def render_ddl(dimension: int) -> str:
@@ -169,11 +198,8 @@ def _has_vector_extension(connection: "Connection[Any]") -> bool:
 def _existing_tables(connection: "Connection[Any]") -> list[str]:
     """Which of our tables are already visible on the search path?"""
     row = connection.execute(
-        "SELECT to_regclass('sources'), to_regclass('chunks'), to_regclass('definitions')"
+        "SELECT to_regclass('sources'), to_regclass('chunks'), "
+        "to_regclass('definitions'), to_regclass('api_keys')"
     ).fetchone()
     assert row is not None
-    return [
-        name
-        for name, found in zip(("sources", "chunks", "definitions"), row, strict=True)
-        if found
-    ]
+    return [name for name, found in zip(_TABLES, row, strict=True) if found]

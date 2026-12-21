@@ -112,6 +112,18 @@ no model credentials. Each repository commits separately. If a commit or file
 is missing, restore the clone containing that commit and repeat the command.
 Fresh databases and normal imports already include definitions.
 
+Personal API keys need their own table. Add it once, the same way, with
+`migrate_api_keys` in place of `migrate_definitions`; either may run first.
+Then issue, list and revoke keys with only the database:
+
+```bash
+uv run --extra store juena-rag keys issue --owner anna --name "laptop"
+uv run --extra store juena-rag keys list
+uv run --extra store juena-rag keys revoke <key id>
+```
+
+`issue` prints the key once. The table keeps only its SHA-256 digest.
+
 ## Run a local search service
 
 You need **Python 3.11 or newer**, **uv** for managing Python dependencies,

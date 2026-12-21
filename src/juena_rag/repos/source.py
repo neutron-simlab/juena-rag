@@ -50,6 +50,15 @@ def decode(data: bytes) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+class GitError(RuntimeError):
+    """The clone cannot produce what was asked: git failed or stalled, or an
+    object is missing.
+
+    A RuntimeError, so callers that catch RuntimeError keep working. The
+    message names the clone's directory: never pass it on to a caller outside.
+    """
+
+
 @dataclass(frozen=True)
 class IndexedSource:
     """A local clone, read at one commit.
@@ -62,7 +71,7 @@ class IndexedSource:
         ValueError: If ``revision`` is not a commit's own full id: a tree or a
             tag, a branch whose name looks like an id, or a shortened id of a
             longer hash.
-        RuntimeError: If git cannot find it.
+        GitError: If git cannot find it.
     """
 
     root: Path
@@ -80,7 +89,7 @@ class IndexedSource:
             input=f"{self.revision}\n".encode("ascii"),
         ).split()
         if found[-1:] == [b"missing"]:
-            raise RuntimeError(f"{self.revision} is not in {self.root}")
+            raise GitError(f"{self.revision} is not in {self.root}")
         if found != [self.revision.encode("ascii"), b"commit"]:
             raise ValueError(f"{self.revision} is not the full id of a commit")
 
@@ -91,7 +100,7 @@ class IndexedSource:
         chunk's ``source_uri`` or asked for again.
 
         Raises:
-            RuntimeError: If any file's object is missing from the clone, even
+            GitError: If any file's object is missing from the clone, even
                 one a caller would go on to skip. A clone missing objects of its
                 own commit is damaged, and should be noticed rather than indexed.
         """
@@ -136,7 +145,7 @@ class IndexedSource:
 
         Raises:
             ValueError: If an entry was listed from another commit.
-            RuntimeError: If git fails, stalls, or cannot produce an entry's file.
+            GitError: If git fails, stalls, or cannot produce an entry's file.
         """
         group: list[Entry] = []
         size = 0
@@ -163,13 +172,11 @@ class IndexedSource:
             end = output.find(b"\n", position)
             header = output[position:end].split() if end >= 0 else []
             if len(header) != 3 or header[1] != b"blob":
-                raise RuntimeError(
-                    f"Git could not read {entry.path!r} at {self.revision}"
-                )
+                raise GitError(f"Git could not read {entry.path!r} at {self.revision}")
             start = end + 1
             stop = start + int(header[2])
             if output[stop : stop + 1] != b"\n":
-                raise RuntimeError(f"Incomplete Git output for {entry.path!r}")
+                raise GitError(f"Incomplete Git output for {entry.path!r}")
             yield entry, decode(output[start:stop])
             position = stop + 1
 
@@ -186,7 +193,7 @@ class IndexedSource:
         if not size.isdigit():
             # `ls-tree -l` prints a size it cannot find, such as `BAD`, when the
             # object is missing from the clone.
-            raise RuntimeError(
+            raise GitError(
                 f"{path!r} at {self.revision} has no object in {self.root}; "
                 "the clone is incomplete"
             )
@@ -201,7 +208,7 @@ class IndexedSource:
         """Run one git command within the deadline.
 
         Raises:
-            RuntimeError: If git fails or stalls; a stalled git is killed.
+            GitError: If git fails or stalls; a stalled git is killed.
         """
         command = [
             "git",
@@ -221,14 +228,17 @@ class IndexedSource:
                 env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
                 check=False,
             )
+        except OSError as error:
+            # No git on the PATH, or it could not be started.
+            raise GitError(f"`git` could not run: {error}") from None
         except subprocess.TimeoutExpired:
-            raise RuntimeError(
+            raise GitError(
                 f"`git {' '.join(arguments)}` in {self.root} took longer than "
                 f"{_TIMEOUT_SECONDS}s and was stopped"
             ) from None
         if result.returncode != 0:
             message = result.stderr.decode(errors="replace").strip()
-            raise RuntimeError(
+            raise GitError(
                 f"`git {' '.join(arguments)}` failed in {self.root} with exit "
                 f"{result.returncode}: {message}"
             )

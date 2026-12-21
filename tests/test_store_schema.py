@@ -101,6 +101,7 @@ def test_the_ddl_applies_to_a_fresh_database(database):
         "sources",
         "chunks",
         "definitions",
+        "api_keys",
     ]
 
 

@@ -7,7 +7,7 @@ here, so a service cannot quietly create a wrong one at startup.
 """
 
 from collections.abc import Sequence
-from typing import Any, Self
+from typing import Any, LiteralString, Self
 
 from pgvector import Vector
 from pgvector.psycopg import register_vector
@@ -357,26 +357,7 @@ class Store:
         ):
             # No index covers lower(); scanning one repository's rows costs
             # about 3 ms on the largest one, so none is added.
-            cursor.execute(
-                """SELECT d.source_id, d.source_revision AS revision, d.source_uri,
-                          d.language, d.dotted, d.name, d.start_line, d.end_line
-                   FROM definitions d JOIN sources s ON s.source_id = d.source_id
-                       AND s.active_revision = d.source_revision
-                   WHERE d.source_id = ANY(%(sources)s)
-                     AND (d.dotted = ANY(%(names)s) OR d.name = ANY(%(names)s)
-                          OR (d.language = 'fortran'
-                              AND (lower(d.dotted) = ANY(%(lowered)s)
-                                   OR lower(d.name) = ANY(%(lowered)s))))
-                   ORDER BY array_position(%(names)s::text[], d.dotted) NULLS LAST,
-                            array_position(%(names)s::text[], d.name) NULLS LAST,
-                            array_position(%(lowered)s::text[], lower(d.dotted))
-                                NULLS LAST,
-                            array_position(%(lowered)s::text[], lower(d.name))
-                                NULLS LAST,
-                            d.source_id, d.source_uri, d.start_line, d.end_line, d.dotted
-                   LIMIT %(limit)s""",
-                params,
-            )
+            cursor.execute(_definitions_sql(), params)
             return [DefinitionHit.model_validate(row) for row in cursor.fetchall()]
 
     def search(
@@ -610,12 +591,52 @@ def _configure_connection(connection: Connection) -> None:
     connection.commit()
 
 
-def _search_sql(dimension: int) -> str:
+#: What :class:`~juena_rag.store.code.CodeStore` adds to every query it shares
+#: with this store: a row counts only if its source is a ``code`` source and the
+#: row is at that source's active revision. Constant text, never a parameter.
+_ACTIVE_CODE_CHUNK: LiteralString = """
+              AND chunks.category = 'code'
+              AND EXISTS (SELECT 1 FROM sources s
+                          WHERE s.source_id = chunks.source_id
+                            AND s.category = 'code'
+                            AND s.active_revision = chunks.source_revision)"""
+
+
+def _definitions_sql(*, code_only: bool = False) -> LiteralString:
+    """Exact-name lookup at each source's active revision.
+
+    ``code_only`` also requires the source to be a ``code`` source.
+    """
+    scope = "AND s.category = 'code'" if code_only else ""
+    return f"""SELECT d.source_id, d.source_revision AS revision, d.source_uri,
+                      d.language, d.dotted, d.name, d.start_line, d.end_line
+               FROM definitions d JOIN sources s ON s.source_id = d.source_id
+                   AND s.active_revision = d.source_revision {scope}
+               WHERE d.source_id = ANY(%(sources)s)
+                 AND (d.dotted = ANY(%(names)s) OR d.name = ANY(%(names)s)
+                      OR (d.language = 'fortran'
+                          AND (lower(d.dotted) = ANY(%(lowered)s)
+                               OR lower(d.name) = ANY(%(lowered)s))))
+               ORDER BY array_position(%(names)s::text[], d.dotted) NULLS LAST,
+                        array_position(%(names)s::text[], d.name) NULLS LAST,
+                        array_position(%(lowered)s::text[], lower(d.dotted))
+                            NULLS LAST,
+                        array_position(%(lowered)s::text[], lower(d.name))
+                            NULLS LAST,
+                        d.source_id, d.source_uri, d.start_line, d.end_line, d.dotted
+               LIMIT %(limit)s"""
+
+
+def _search_sql(dimension: int, *, code_only: bool = False) -> str:
     """The two-stage query. ``dimension`` is interpolated for the same reason the DDL's is.
 
     A cast to ``bit(N)`` is a type, and a type cannot be a query parameter -- so
     the number goes into the text, exactly as it does in ``ddl.sql``.
+
+    ``code_only`` adds :data:`_ACTIVE_CODE_CHUNK` to the candidates' filter, so it
+    applies before ranking and limiting, never after.
     """
+    scope = _ACTIVE_CODE_CHUNK if code_only else ""
     return f"""
         WITH candidates AS (
             SELECT chunk_id, source_id, source_revision, chunk_index,
@@ -625,7 +646,7 @@ def _search_sql(dimension: int) -> str:
             FROM chunks
             WHERE (%(sources)s::text[] IS NULL OR source_id = ANY(%(sources)s))
               AND (%(categories)s::text[] IS NULL OR category = ANY(%(categories)s))
-              AND (%(chunk_kinds)s::text[] IS NULL OR chunk_kind = ANY(%(chunk_kinds)s))
+              AND (%(chunk_kinds)s::text[] IS NULL OR chunk_kind = ANY(%(chunk_kinds)s)){scope}
             -- The indexed expression, applied to the same column with the same
             -- cast. Drop the `::bit(N)` and Postgres plans a sequential scan
             -- without saying so.

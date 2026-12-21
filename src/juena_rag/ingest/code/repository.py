@@ -9,11 +9,12 @@ the files are split. juena-rag reads it and holds no chunk size of its own.
 """
 
 import fnmatch
-import os
 import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from juena_rag.repos import Entry, IndexedSource
 
 try:
     import yaml
@@ -265,57 +266,22 @@ def is_doc(config: RepoConfig, rel_path: str) -> bool:
     return False
 
 
-def list_files(config: RepoConfig, root: Path) -> list[str]:
-    """List the files worth indexing.
+def list_files(config: RepoConfig, source: IndexedSource) -> list[Entry]:
+    """List the files worth indexing, as the commit holds them.
 
-    Sorted so two runs over the same revision produce the same ``chunk_index`` for
-    the same chunk -- ``os.walk`` returns whatever order the filesystem gives it.
+    Only files in the commit count: edits, untracked and ignored files in the
+    clone's folder are never indexed, and neither are links or submodules.
 
     Args:
         config: The repository's settings.
-        root: The clone's root directory.
+        source: The clone, at the commit being indexed.
 
     Returns:
-        Every repository-relative path that passes the rules and the size
-        limit, sorted.
+        Every ordinary file that passes the rules and the size limit, sorted by
+        path so two runs over one commit number their chunks the same.
     """
-    found: list[str] = []
-    for directory, _subdirectories, filenames in os.walk(root):
-        for filename in filenames:
-            path = Path(directory) / filename
-            rel_path = str(path.relative_to(root))
-
-            if not wanted(config, rel_path):
-                continue
-            try:
-                if path.stat().st_size > config.max_file_bytes:
-                    continue
-            except OSError:
-                # A broken symlink, or a file that vanished mid-walk.
-                continue
-            found.append(rel_path)
-
-    found.sort()
-    return found
-
-
-def read_file(root: Path, rel_path: str) -> str:
-    """Read one file as text, refusing to read outside the repository.
-
-    ``errors="replace"`` rather than strict: a stray non-UTF-8 byte in one file of
-    two hundred should cost that file's characters, not the whole ingest.
-
-    Args:
-        root: The clone's root directory.
-        rel_path: The file's path inside the repository.
-
-    Returns:
-        The file's text.
-
-    Raises:
-        ValueError: If the path resolves outside the repository.
-    """
-    path = (root / rel_path).resolve()
-    if not path.is_relative_to(root.resolve()):
-        raise ValueError(f"{rel_path!r} resolves outside the repository")
-    return path.read_text(errors="replace")
+    return [
+        entry
+        for entry in source.files()
+        if wanted(config, entry.path) and entry.size <= config.max_file_bytes
+    ]

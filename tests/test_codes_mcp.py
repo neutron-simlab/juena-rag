@@ -12,6 +12,7 @@ import logging
 import socket
 import threading
 import time
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -75,8 +76,6 @@ def a_free_port() -> int:
 @pytest.fixture
 def served(corpus):  # noqa: F811 - the fixture imported above
     """The whole service on a loopback port, and a key for it."""
-    import uvicorn
-
     from juena_rag.service.app import create_app
     from juena_rag.service.codes_mcp import codes_mcp_app, create_codes_mcp
     from juena_rag.store.keys import authenticate_in, issue_key
@@ -103,32 +102,40 @@ def served(corpus):  # noqa: F811 - the fixture imported above
             allowed_origins=[f"https://{GATEWAY}"],
         ),
     )
-    port = a_free_port()
-    uvicorn_server = uvicorn.Server(
-        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
-    )
-    thread = threading.Thread(target=uvicorn_server.run, daemon=True)
-    thread.start()
-    deadline = time.monotonic() + 10
-    while not uvicorn_server.started:
-        if time.monotonic() > deadline or not thread.is_alive():
-            raise RuntimeError("the test server did not start")
-        time.sleep(0.02)
-
     issued = issue_key(corpus.database, owner="anna", name="test")
     corpus.database.commit()
-    try:
+    with serving(app) as base:
         yield SimpleNamespace(
             corpus=corpus,
-            base=f"http://127.0.0.1:{port}",
-            url=f"http://127.0.0.1:{port}/codes-mcp",
+            base=base,
+            url=f"{base}/codes-mcp",
             key=issued.key,
             key_id=issued.record.key_id,
             budget=budget,
             checked=checked,
         )
+
+
+@contextmanager
+def serving(app):
+    """Run ``app`` under uvicorn on a free loopback port; yield its base URL."""
+    import uvicorn
+
+    port = a_free_port()
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    )
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started:
+        if time.monotonic() > deadline or not thread.is_alive():
+            raise RuntimeError("the test server did not start")
+        time.sleep(0.02)
+    try:
+        yield f"http://127.0.0.1:{port}"
     finally:
-        uvicorn_server.should_exit = True
+        server.should_exit = True
         thread.join(10)
 
 

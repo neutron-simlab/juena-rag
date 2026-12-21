@@ -1255,3 +1255,78 @@ def test_auto_keeps_what_the_declaration_pass_cut(clone, monkeypatch):
     # sphere.c, which declares Fq, was not read: both answers say so.
     for answer in answers:
         assert answer["evidence"] == [] and answer["truncated"] is True
+
+
+# --------------------------------------------------------------------------- #
+# Step 4 follow-up: bounded git work for calls
+# --------------------------------------------------------------------------- #
+
+
+def test_import_lookups_are_bounded_before_any_package_check(tmp_path, monkeypatch):
+    """40 distinct imports: git work stops at the lookup budget, and says so."""
+    from juena_rag.repos import calls as calls_module
+
+    modules = {f"many/m{i}.py": f"def f{i}():\n    return {i}\n" for i in range(40)}
+    caller = "".join(f"from .m{i} import f{i}\n" for i in range(40))
+    caller += "def caller():\n" + "".join(f"    f{i}()\n" for i in range(40))
+    clones = tmp_path / "clones"
+    revision = a_commit(
+        clones / "sample",
+        {"many/__init__.py": "", "many/caller.py": caller, **modules},
+    )
+    row = a_row(
+        revision,
+        source_uri="many/caller.py",
+        dotted="caller",
+        name="caller",
+        start_line=41,
+        end_line=81,
+    )
+    store = FakeStore(revision, definitions=[row])
+    run = source_module.IndexedSource._git
+    commands: list[str] = []
+
+    def counting(self, *arguments, **kwargs):
+        commands.append(arguments[0])
+        return run(self, *arguments, **kwargs)
+
+    monkeypatch.setattr(source_module.IndexedSource, "_git", counting)
+
+    answer = query_repo(
+        store, clones, "sample", "What does it call?", symbol="caller", intent="calls"
+    )
+
+    assert len(answer["evidence"]) == calls_module.MAX_TARGET_FILES
+    assert answer["truncated"] is True
+    # Without the budget, each of the 40 imports cost a package check.
+    assert len(commands) < 2 * calls_module.MAX_IMPORT_LOOKUPS + 10
+
+
+def test_both_call_passes_share_one_set_of_lookups(clone, monkeypatch):
+    """The exact pass finds calls the row does not match; the search pass reuses them."""
+    clones, revision = clone
+    row = a_row(
+        revision,
+        source_uri="pkg/job.py",
+        dotted="many",
+        name="many",
+        start_line=9,  # not where `many` starts, so the exact pass does not answer
+        end_line=42,
+    )
+    store = FakeStore(revision, definitions=[row], search=["pkg/job.py"])
+    entry = source_module.IndexedSource.entry
+    asked: list[str] = []
+
+    def counting(self, path):
+        asked.append(path)
+        return entry(self, path)
+
+    monkeypatch.setattr(source_module.IndexedSource, "entry", counting)
+
+    answer = query_repo(
+        store, clones, "sample", "What does it call?", symbol="many", intent="calls"
+    )
+
+    assert answer["evidence"] and store.searches == 1
+    assert asked.count("pkg/__init__.py") == 1
+    assert asked.count("pkg/lib.py") == 1

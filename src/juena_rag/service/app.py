@@ -6,7 +6,8 @@ and the same question asked through the library always get the same answer.
 """
 
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
+from typing import Any
 
 import anyio.to_thread
 
@@ -19,6 +20,7 @@ from juena_rag.store.pgvector import Store
 try:
     from fastapi import APIRouter, FastAPI, HTTPException, Request
     from fastapi.responses import JSONResponse
+    from starlette.routing import Route
 except ImportError:  # pragma: no cover - depends on the install, not the code
     raise ImportError(
         "the HTTP service needs FastAPI, which is not installed. "
@@ -37,7 +39,9 @@ STATUS_BY_ERROR: dict[type[Exception], int] = {
 }
 
 
-def create_app(store: Store, *, max_concurrency: int | None = None) -> FastAPI:
+def create_app(
+    store: Store, *, max_concurrency: int | None = None, codes_mcp: Any = None
+) -> FastAPI:
     """Build the app around one already-open store.
 
     The store is a parameter rather than something built here: it holds a
@@ -48,6 +52,9 @@ def create_app(store: Store, *, max_concurrency: int | None = None) -> FastAPI:
         store: An already-open store.
         max_concurrency: How many requests may be inside a handler at once.
             None keeps anyio's default.
+        codes_mcp: codes-mcp's ASGI app, from
+            :func:`~juena_rag.service.codes_mcp.codes_mcp_app`, or None to serve
+            ``/v1`` alone. Its routes are tried after every ``/v1`` route.
 
     Returns:
         The FastAPI application.
@@ -61,7 +68,10 @@ def create_app(store: Store, *, max_concurrency: int | None = None) -> FastAPI:
         if max_concurrency is not None:
             limiter = anyio.to_thread.current_default_thread_limiter()
             limiter.total_tokens = max_concurrency
-        yield
+        async with AsyncExitStack() as stack:
+            if codes_mcp is not None:
+                await stack.enter_async_context(codes_mcp.lifespan(app))
+            yield
 
     app = FastAPI(
         title="juena-rag",
@@ -150,6 +160,14 @@ def create_app(store: Store, *, max_concurrency: int | None = None) -> FastAPI:
         return {"status": "ok"}
 
     app.include_router(router)
+    if codes_mcp is not None:
+        # One exact route per path codes-mcp serves, each handing the request to
+        # its whole app, middleware included. Not a mount at "/": that would
+        # catch every unmatched path, so /v1 would lose FastAPI's trailing-slash
+        # redirects, 405s and JSON 404s. Nor a mount at "/codes-mcp", which
+        # redirects to "/codes-mcp/".
+        for route in codes_mcp.routes:
+            app.router.routes.append(Route(route.path, endpoint=codes_mcp))
     return app
 
 

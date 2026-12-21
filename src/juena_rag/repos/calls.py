@@ -22,6 +22,11 @@ MAX_CALLS = 8
 #: Most imported files one request reads to find call targets.
 MAX_TARGET_FILES = 5
 
+#: Most distinct imports one request follows. Each costs git work -- package
+#: checks, then a read -- before the file cap above can apply, so this bounds
+#: the git processes a request starts.
+MAX_IMPORT_LOOKUPS = 2 * MAX_TARGET_FILES
+
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 _NEW_SCOPES = (
     *_FUNCTIONS,
@@ -59,7 +64,7 @@ def _direct_calls(node: ast.AST) -> Iterator[ast.Call]:
 
 
 def _imported_file(
-    targets: "_Targets",
+    targets: "Targets",
     source: IndexedSource,
     file: PurePosixPath,
     statement: ast.ImportFrom,
@@ -158,12 +163,20 @@ def _imported_calls(
                     yield call, binding, alias.name
 
 
-class _Targets:
-    """One request's imported files, at most :data:`MAX_TARGET_FILES`, and package checks."""
+class Targets:
+    """One request's imported files and package checks, each looked up once.
+
+    Bounded: at most :data:`MAX_IMPORT_LOOKUPS` distinct imports are followed
+    and :data:`MAX_TARGET_FILES` files read. Pass one instance to every
+    :func:`call_candidates` call of a request so both passes share it.
+    """
 
     def __init__(self) -> None:
         self.modules: dict[PurePosixPath, _Module | None] = {}
         self.packages: dict[PurePosixPath, bool] = {}
+        self.imports: dict[
+            tuple[PurePosixPath, str | None, int], PurePosixPath | None
+        ] = {}
         self.cut = False
 
     def is_package(self, source: IndexedSource, directory: PurePosixPath) -> bool:
@@ -182,7 +195,14 @@ class _Targets:
         symbol: str,
     ) -> tuple[PurePosixPath, ast.FunctionDef | ast.AsyncFunctionDef, list[str]] | None:
         """Follow the import only when the other file has one clear definition."""
-        target = _imported_file(self, source, file, binding)
+        # The same statement in the same directory resolves the same way.
+        key = (file.parent, binding.module, binding.level)
+        if key not in self.imports:
+            if len(self.imports) >= MAX_IMPORT_LOOKUPS:
+                self.cut = True
+                return None
+            self.imports[key] = _imported_file(self, source, file, binding)
+        target = self.imports[key]
         if target is None or target == file:
             return None
         if target not in self.modules:
@@ -214,6 +234,7 @@ def call_candidates(
     files: list[tuple[PurePosixPath, str]],
     question: str,
     caller: str,
+    targets: Targets | None = None,
 ) -> tuple[list[dict], bool]:
     """Check both ends of each direct call made by ``caller``.
 
@@ -223,12 +244,15 @@ def call_candidates(
         files: Paths and their languages, in the order to read them.
         question: The caller's question; names a caller when ``caller`` is empty.
         caller: The calling function, e.g. ``Job.step``, or empty.
+        targets: The request's lookups so far, shared across calls; a fresh
+            one if None.
 
     Returns:
-        The call records, and whether :data:`MAX_CALLS` or
-        :data:`MAX_TARGET_FILES` cut them.
+        The call records, and whether :data:`MAX_CALLS`,
+        :data:`MAX_TARGET_FILES` or :data:`MAX_IMPORT_LOOKUPS` cut them.
     """
-    targets = _Targets()
+    if targets is None:
+        targets = Targets()
     records = []
     for file, language in files:
         if language != "python" or file.suffix != ".py":

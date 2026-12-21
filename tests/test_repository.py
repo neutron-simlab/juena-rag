@@ -1,10 +1,11 @@
 """Which files get indexed, and which of them count as documentation.
 
-No git and no network: every test builds a directory tree in a temporary folder and
-asks the same questions of it that an ingest asks of a clone.
+No network: the tests that list or collect files build a small git repository in a
+temporary folder and ask the same questions of it that an ingest asks of a clone.
 """
 
 import pytest
+from gitrepo import a_commit, needs_git, write
 
 pytest.importorskip("yaml", reason="needs the `[ingest]` extra")
 
@@ -14,26 +15,30 @@ from juena_rag.ingest.code.repository import (  # imported below the skip, delib
     is_doc,
     list_files,
     load_repositories,
-    read_file,
     wanted,
 )
+from juena_rag.repos import IndexedSource
 
 
+@needs_git
 def test_collect_retains_the_file_outline_once_even_for_overlapping_chunks(tmp_path):
     pytest.importorskip("chonkie")
     from juena_rag.ingest.code.pipeline import collect
 
-    (tmp_path / "jobs.py").write_text(
-        "class Job:\n    def run_step(self):\n        return 2\n"
-        + "    # padding\n" * 100
+    revision = a_commit(
+        tmp_path,
+        {
+            "jobs.py": "class Job:\n    def run_step(self):\n        return 2\n"
+            + "    # padding\n" * 100,
+            "sphere.c": "int radius(void) { return 1; }\n",
+            "fit.cpp": "int size() { return 2; }\n",
+            "calc.f90": "subroutine calc()\nend subroutine calc\n",
+            "manual.tex": r"\section{Heading}",
+        },
     )
-    (tmp_path / "sphere.c").write_text("int radius(void) { return 1; }\n")
-    (tmp_path / "fit.cpp").write_text("int size() { return 2; }\n")
-    (tmp_path / "calc.f90").write_text("subroutine calc()\nend subroutine calc\n")
-    (tmp_path / "manual.tex").write_text(r"\section{Heading}")
     chunks, definitions = collect(
         a_config(include_globs=["**/*"], chunk_size=120, chunk_overlap=40),
-        tmp_path,
+        IndexedSource(tmp_path, revision),
         None,
     )
     assert len(chunks) > 5
@@ -60,14 +65,6 @@ def a_config(**overrides) -> RepoConfig:
     }
     settings.update(overrides)
     return RepoConfig(**settings)
-
-
-def a_tree(root, files: dict[str, str]) -> None:
-    """Write ``{relative path: contents}`` under ``root``."""
-    for rel_path, text in files.items():
-        path = root / rel_path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
 
 
 # --------------------------------------------------------------------------- #
@@ -120,27 +117,54 @@ def test_the_jscatter_docs_paths_that_shipped_match_nothing():
 
 
 # --------------------------------------------------------------------------- #
-# Walking a tree
+# Listing a commit
 # --------------------------------------------------------------------------- #
 
 
+def listed(config, root, revision) -> list[str]:
+    return [entry.path for entry in list_files(config, IndexedSource(root, revision))]
+
+
+@needs_git
 def test_the_file_list_is_sorted_so_two_runs_number_chunks_the_same(tmp_path):
-    """`chunk_index` is position in the batch, and `os.walk` has no fixed order."""
-    a_tree(tmp_path, {"z.py": "z = 1", "a.py": "a = 1", "m/n.py": "n = 1"})
-    assert list_files(a_config(), tmp_path) == ["a.py", "m/n.py", "z.py"]
+    """`chunk_index` is position in the batch, so the order must be fixed."""
+    revision = a_commit(tmp_path, {"z.py": "z = 1", "a.py": "a = 1", "m/n.py": "n"})
+    assert listed(a_config(), tmp_path, revision) == ["a.py", "m/n.py", "z.py"]
 
 
+@needs_git
 def test_a_file_over_the_size_limit_is_skipped(tmp_path):
-    a_tree(tmp_path, {"small.py": "x = 1", "big.py": "x = 1" * 500})
+    revision = a_commit(tmp_path, {"small.py": "x = 1", "big.py": "x = 1" * 500})
     config = a_config(max_file_bytes=100)
-    assert list_files(config, tmp_path) == ["small.py"]
+    assert listed(config, tmp_path, revision) == ["small.py"]
 
 
-def test_reading_outside_the_repository_is_refused(tmp_path):
-    """A config is trusted; a path built from one is still checked."""
-    a_tree(tmp_path, {"inside.py": "x = 1"})
-    with pytest.raises(ValueError, match="outside the repository"):
-        read_file(tmp_path, "../escaped.py")
+@needs_git
+def test_collect_indexes_the_commit_not_the_clone_folder(tmp_path):
+    """Edited, untracked and ignored files in a clone must never reach the index.
+
+    The ingest records the commit as the chunks' revision; text that is not in
+    that commit would be served under a citation it does not match.
+    """
+    pytest.importorskip("chonkie")
+    from juena_rag.ingest.code.pipeline import collect
+
+    revision = a_commit(
+        tmp_path, {"kept.py": "committed = 1\n", ".gitignore": "ignored.py\n"}
+    )
+    write(
+        tmp_path,
+        {
+            "kept.py": "edited_after_commit = 1\n",
+            "untracked.py": "untracked_note = 1\n",
+            "ignored.py": "ignored_secret = 1\n",
+        },
+    )
+
+    chunks, _ = collect(a_config(), IndexedSource(tmp_path, revision), None)
+
+    assert {chunk.source_uri for chunk in chunks} == {"kept.py"}
+    assert "".join(chunk.text for chunk in chunks) == "committed = 1\n"
 
 
 # --------------------------------------------------------------------------- #

@@ -25,49 +25,45 @@ from juena_rag.ingest.code.repository import (
     is_doc,
     list_files,
     load_repositories,
-    read_file,
     sync,
 )
 from juena_rag.parsers import outline
+from juena_rag.repos import IndexedSource
 from juena_rag.schema.boundary import ChunkBatch
 from juena_rag.schema.models import CodeDefinition, SourceMetadata
 from juena_rag.schema.registry import CodeChunk
 
 
 def collect(
-    config: RepoConfig, root: Path, limit: int | None
+    config: RepoConfig, source: IndexedSource, limit: int | None
 ) -> tuple[list[CodeChunk], list[CodeDefinition]]:
     """Chunk every indexable file, numbered continuously across the repository.
 
     Continuity matters: ``chunk_index`` is a chunk's position in the batch, so
-    restarting the count per file would give several chunks the same index. A
-    file that cannot be read is skipped with a message.
+    restarting the count per file would give several chunks the same index.
+    Every file is read from the commit, so the chunks match the revision they
+    are stored under; a file git cannot produce stops the ingest.
 
     Args:
         config: The repository's settings.
-        root: The clone's root directory.
+        source: The clone, at the commit being indexed.
         limit: Only the first this-many files. None means all of them.
 
     Returns:
         The chunks and declarations of every file, in sorted path order.
     """
-    paths = list_files(config, root)
+    entries = list_files(config, source)
     if limit is not None:
-        paths = paths[:limit]
+        entries = entries[:limit]
 
     chunks = []
     definitions = []
-    for rel_path in paths:
-        try:
-            source = read_file(root, rel_path)
-        except OSError as error:
-            print(f"  skipped {rel_path}: {error}", file=sys.stderr)
-            continue
-
+    for entry, text in source.read_many(entries):
+        rel_path = entry.path
         language = detect_language(rel_path)
-        parsed = outline(language, source)
+        parsed = outline(language, text)
         pieces = chunk_file(
-            source,
+            text,
             rel_path,
             is_doc=is_doc(config, rel_path),
             chunk_size=config.chunk_size,
@@ -79,7 +75,8 @@ def collect(
             definitions.extend(code_definitions(rel_path, language, parsed))
 
     print(
-        f"  {len(paths)} files -> {len(chunks)} chunks, {len(definitions)} definitions"
+        f"  {len(entries)} files -> {len(chunks)} chunks, "
+        f"{len(definitions)} definitions"
     )
     return chunks, definitions
 
@@ -166,7 +163,7 @@ def ingest_repository(
     revision = current_revision(root)
     print(f"  at {revision[:12]} in {root}")
 
-    chunks, definitions = collect(config, root, limit)
+    chunks, definitions = collect(config, IndexedSource(root, revision), limit)
     if not chunks:
         print("nothing to ingest", file=sys.stderr)
         return 1

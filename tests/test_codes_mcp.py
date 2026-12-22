@@ -265,6 +265,8 @@ def test_the_instructions_tell_a_client_when_to_use_juena(served):
     assert '"use juena"' in instructions
     assert "cite its path, lines and revision" in instructions
     assert "Never invent a\ndeclaration, call target or citation" in instructions
+    assert "only when it appears in a successful tool result" in instructions
+    assert "Check function\nsignatures" in instructions
     # A stale expected_revision keeps answering retry, so retrying read-file alone
     # never recovers: the agent must refresh its evidence.
     assert "if read-file returns retry, repeat query-repo" in instructions

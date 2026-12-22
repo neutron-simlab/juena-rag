@@ -64,7 +64,7 @@ __all__ = [
 SERVER_NAME = "juena"
 
 DEFAULT_URL = "http://127.0.0.1:8000/codes-mcp"
-DEFAULT_MODEL = "alias-fast"
+DEFAULT_MODEL = "alias-glimmer"
 #: Blablador's endpoint, as juena-rag's embedder uses it.
 DEFAULT_BLABLADOR_URL = "https://api.blablador.fz-juelich.de/v1"
 
@@ -190,8 +190,8 @@ async def ask(question: str, *, model: Any, url: str, key: str) -> list[Any]:
 def blablador_model(name: str = DEFAULT_MODEL) -> Any:
     """A Blablador chat model through its OpenAI-compatible API.
 
-    Low reasoning effort and no SDK retries, as the chatbot calls ``alias-fast``;
-    a failed call ends the run rather than repeating silently.
+    Use low reasoning effort, as in the chatbot’s source selector.
+    A failed call ends the run without an automatic retry.
 
     Args:
         name: A Blablador model or alias.

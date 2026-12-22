@@ -407,6 +407,7 @@ def test_several_questions_share_one_event_loop(
     requests: list[str] = []
 
     async def completions(request: Request):
+        assert (await request.json())["model"] == "alias-glimmer"
         requests.append(
             json.dumps(dict(request.headers)) + (await request.body()).decode()
         )
@@ -415,7 +416,7 @@ def test_several_questions_share_one_event_loop(
                 "id": f"chat-{len(requests)}",
                 "object": "chat.completion",
                 "created": 0,
-                "model": "alias-fast",
+                "model": "alias-glimmer",
                 "choices": [
                     {
                         "index": 0,

@@ -30,10 +30,10 @@ uv run --group agent-demo python use-cases/codes-mcp/agent.py \
 It prints each tool call, a one-line summary of each answer and the reply.
 `JUENA_MCP_URL` or `--url` points it at another service (default
 `http://127.0.0.1:8000/codes-mcp`), and `--model` picks another Blablador model
-(default `alias-fast`). Settings are resolved independently. Command-line options
-take precedence over environment variables, which take precedence over a `.env` in
-the current folder or above it. Check that the selected endpoint is the intended
-destination for your personal key.
+(default `alias-glimmer`, Muse Glimmer 1.5 30B). Settings are resolved
+independently. Command-line options take precedence over environment variables,
+which take precedence over a `.env` in the current folder or above it. Check that
+the selected endpoint is the intended destination for your personal key.
 
 With no question it asks three prompts, to see whether the server's instructions
 steer the model, since its own prompt names no tool:

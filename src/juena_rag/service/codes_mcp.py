@@ -85,11 +85,14 @@ declaration, call target or citation.
 1. resolve-repo-id lists the repositories; pass the name you know, or describe what
    you look for.
 2. query-repo gathers evidence from one repository: declarations, direct Python calls,
-   or excerpts by meaning. Pass `symbol` for an exact name, and `intent` when you know
-   what you want.
+   or excerpts by meaning. Pass `symbol` only when you know a declaration's exact
+   name, such as `Job.step`; a topic word such as `cylinder` belongs in `query`,
+   with `symbol` empty. Pass `intent` when you know what you want.
 3. search-text finds the lines holding an exact text. Use it for exact strings, error
    messages and occurrences of names or calls; use query-repo for conceptual questions,
-   declarations and verified Python call targets. A text match alone does not establish
+   declarations and verified Python call targets. Search only for a text you
+   expect verbatim in the code: a topic word such as `cylinder` matches every
+   mention, so ask query-repo instead. A text match alone does not establish
    a call relationship. Narrow a search with `path_glob`, a pattern on the path within
    the repository, e.g. `*.py`.
 4. read-file opens lines of a file; pass an evidence record's or a match's `path`, its

@@ -282,6 +282,12 @@ def test_the_instructions_tell_a_client_when_to_use_juena(served):
     assert "A text match alone does not establish\n   a call relationship" in (
         instructions
     )
+    # A topic word as symbol finds only declarations of that name, and as a literal
+    # search it matches every mention (benchmarked in the wording check).
+    assert "Pass `symbol` only when you know a declaration's exact\n   name" in (
+        instructions
+    )
+    assert "Search only for a text you\n   expect verbatim in the code" in instructions
 
 
 @pytest.mark.anyio

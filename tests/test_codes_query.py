@@ -911,7 +911,11 @@ def test_a_later_checkout_does_not_change_a_search(tmp_path):
     assert after == before and found_paths(after) == ["marked.py", "plain.py"]
 
 
-def a_long_path_repository(root: Path) -> tuple[str, str, str]:
+def a_long_path_repository(
+    root: Path,
+    kept_text: str = "needle\n" * 7,
+    refused_text: str = "needle REFUSED-TEXT\n",
+) -> tuple[str, str, str]:
     """A commit with a path whose public form is 1,024 characters, and one of 1,025.
 
     Made with git's plumbing: no file system takes such paths in a folder.
@@ -921,7 +925,7 @@ def a_long_path_repository(root: Path) -> tuple[str, str, str]:
     prefix = len("/repos/sample/")
     kept = base + "k" * (1024 - prefix - len(base))
     refused = base + "r" * (1025 - prefix - len(base))
-    contents = {kept: "needle\n" * 7, refused: "needle REFUSED-TEXT\n"}
+    contents = {kept: kept_text, refused: refused_text}
     for path, text in contents.items():
         blob = root / "blob.tmp"
         blob.write_text(text)
@@ -946,6 +950,63 @@ def test_a_path_read_file_would_refuse_is_never_shown(tmp_path):
     assert refused not in serialised and "REFUSED-TEXT" not in serialised
     shown = read_file(FakeStore(revision), clones, f"/repos/sample/{kept}")
     assert shown["status"] == "ok"
+
+
+def test_query_repo_never_shows_a_path_read_file_would_refuse(tmp_path):
+    clones = tmp_path / "clones"
+    revision, kept, refused = a_long_path_repository(
+        clones / "sample",
+        kept_text="def calculate(q):\n    return q\n",
+        refused_text="def calculate(q):\n    return 'REFUSED-TEXT'\n",
+    )
+    store = FakeStore(
+        revision,
+        definitions=[
+            a_row(revision, source_uri=kept),
+            a_row(revision, source_uri=refused),
+        ],
+    )
+
+    answer = query_repo(
+        store,
+        clones,
+        "sample",
+        "Where is calculate defined?",
+        symbol="calculate",
+        intent="definition",
+    )
+
+    assert answer["status"] == "ok"
+    assert [record["path"] for record in answer["evidence"]] == [
+        f"/repos/sample/{kept}"
+    ]
+    serialised = json.dumps(answer)
+    assert refused not in serialised and "REFUSED-TEXT" not in serialised
+
+
+def test_evidence_is_left_out_when_either_of_its_paths_is_too_long(clone, monkeypatch):
+    clones, revision = clone
+    fits = "/repos/sample/" + "f" * (1024 - len("/repos/sample/"))
+    too_long = fits + "x"
+    records = [
+        {"kind": "call", "path": "/repos/sample/lib.py", "caller_path": fits},
+        {"kind": "declaration", "path": too_long},
+        {"kind": "call", "path": "/repos/sample/lib.py", "caller_path": too_long},
+        {"kind": "excerpt", "path": fits},
+    ]
+
+    def gathered(found):
+        monkeypatch.setattr(
+            evidence_module, "_gather", lambda request, symbol, intent: (found, False)
+        )
+        return query_repo(FakeStore(revision), clones, "sample", "anything")
+
+    answer = gathered(records)
+    none_left = gathered(records[1:3])
+
+    assert answer["evidence"] == [records[0], records[3]]
+    assert answer["status"] == "ok" and answer["truncated"] is False
+    assert none_left["status"] == "empty" and none_left["evidence"] == []
 
 
 def test_text_that_looks_like_an_option_is_still_literal(clone):

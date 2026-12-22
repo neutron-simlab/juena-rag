@@ -1,7 +1,7 @@
 """codes-mcp: the indexed code repositories over MCP, for institute members' agents.
 
-Needs the ``[serve]`` extra. Three read-only tools -- ``resolve-repo-id``,
-``query-repo`` and ``read-file`` -- answer from
+Needs the ``[serve]`` extra. Four read-only tools -- ``resolve-repo-id``,
+``query-repo``, ``search-text`` and ``read-file`` -- answer from
 :class:`~juena_rag.store.code.CodeStore`, so nothing but active code sources is
 ever reachable, and from git at the indexed commit through
 :mod:`juena_rag.repos.evidence`.
@@ -55,6 +55,7 @@ PATH = "/codes-mcp"
 
 #: Serialised bytes of one answer (decision D9 for ``query-repo``).
 QUERY_REPO_MAX_BYTES = 16 * 1024
+SEARCH_TEXT_MAX_BYTES = 16 * 1024
 READ_FILE_MAX_BYTES = 32 * 1024
 RESOLVE_MAX_BYTES = 16 * 1024
 
@@ -86,13 +87,18 @@ declaration, call target or citation.
 2. query-repo gathers evidence from one repository: declarations, direct Python calls,
    or excerpts by meaning. Pass `symbol` for an exact name, and `intent` when you know
    what you want.
-3. read-file opens lines of a file; pass an evidence record's `path`, its
+3. search-text finds the lines holding an exact text. Use it for exact strings, error
+   messages and occurrences of names or calls; use query-repo for conceptual questions,
+   declarations and verified Python call targets. A text match alone does not establish
+   a call relationship. Narrow a search with `path_glob`, a pattern on the path within
+   the repository, e.g. `*.py`.
+4. read-file opens lines of a file; pass an evidence record's or a match's `path`, its
    `start_line - 1` as `offset`, and the answer's `revision` as `expected_revision`.
 
 Every excerpt is read from git at `revision`. `status: retry` means the index moved:
-if read-file returns retry, repeat query-repo and use the new evidence and revision; if
-query-repo returns retry, repeat the query. `truncated: true` means something was left
-out.
+if read-file returns retry, repeat query-repo or search-text and use the new evidence
+and revision; if query-repo or search-text returns retry, repeat it. `truncated: true`
+means something was left out.
 """
 
 
@@ -342,12 +348,53 @@ def create_codes_mcp(
             ),
         )
 
+    @server.tool(name="search-text", annotations=read_only)
+    def search_text(
+        repo_id: Annotated[
+            str, Field(max_length=200, description="From resolve-repo-id.")
+        ],
+        text: Annotated[
+            str,
+            Field(
+                max_length=evidence.MAX_TEXT_CHARS,
+                description="One line of text, matched exactly, case included.",
+            ),
+        ],
+        path_glob: Annotated[
+            str,
+            Field(
+                max_length=evidence.MAX_GLOB_CHARS,
+                description="Only paths, relative to the repository's root, "
+                "matching this, e.g. *.py or src/pkg/*; * also matches /. Empty "
+                "for all files.",
+            ),
+        ] = "",
+    ) -> dict:
+        """Find the lines holding an exact text in one JüNA repository, at its
+        indexed commit.
+
+        Returns {"repo_id", "revision", "status", "truncated", "matches"}.
+        status is ok, empty, retry (the index moved: repeat this search),
+        missing_commit or unknown_repo. Each match has path, start_line,
+        end_line, column, excerpt (the line, or part of a long one) and
+        truncated. truncated on the answer means matches were left out: narrow
+        the search with path_glob.
+        """
+        return run(
+            "search-text",
+            lambda: fit(
+                evidence.search_text(store, clones, repo_id, text, path_glob=path_glob),
+                "matches",
+                SEARCH_TEXT_MAX_BYTES,
+            ),
+        )
+
     @server.tool(name="read-file", annotations=read_only)
     def read_file(
         file_path: Annotated[
             str,
             Field(
-                max_length=1024,
+                max_length=evidence.MAX_PATH_CHARS,
                 description="/repos/<repo_id>/<path>, as evidence gives it.",
             ),
         ],
@@ -371,8 +418,9 @@ def create_codes_mcp(
 
         Returns {"path", "revision", "status", "start_line", "end_line",
         "total_lines", "truncated", "content"}. status is ok, retry (the
-        index moved: repeat query-repo and use its new evidence and revision),
-        not_found, too_large, out_of_range, missing_commit or unknown_repo.
+        index moved: repeat query-repo or search-text and use its new evidence
+        and revision), not_found, too_large, out_of_range, missing_commit or
+        unknown_repo.
         """
         return run(
             "read-file",

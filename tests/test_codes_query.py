@@ -1,4 +1,4 @@
-"""codes-mcp's reads: the code-only store, and the evidence its three tools return.
+"""codes-mcp's reads: the code-only store, and what its four tools return.
 
 The database tests ingest a real git repository through the ingestion code, then
 change the clone's folder, so anything read from the folder instead of the
@@ -23,7 +23,13 @@ from juena_rag import ChunkBatch, CodeChunk, ManualChunk, SourceMetadata
 from juena_rag.repos import IndexedSource
 from juena_rag.repos import evidence as evidence_module
 from juena_rag.repos import source as source_module
-from juena_rag.repos.evidence import query_repo, read_file, resolve_repo_id
+from juena_rag.repos.evidence import (
+    BadArgument,
+    query_repo,
+    read_file,
+    resolve_repo_id,
+    search_text,
+)
 from juena_rag.schema.models import DefinitionHit, SearchHit, SearchResult, SourceRow
 
 pytestmark = needs_git
@@ -624,6 +630,330 @@ def test_resolve_puts_an_exact_name_first_and_lists_the_rest(corpus):
         "description": "A sample repository.",
     }
     assert answer["truncated"] is False and not leaked(answer)
+
+
+# --------------------------------------------------------------------------- #
+# search-text
+# --------------------------------------------------------------------------- #
+
+
+def test_search_text_is_scoped_like_the_other_tools(corpus):
+    """A document's id is unknown, its clone is never opened, and nothing embeds."""
+    hidden = search_text(corpus.code, corpus.clones, "secret-manual", "SECRET")
+    unknown = search_text(corpus.code, corpus.clones, "nothing", "SECRET")
+    found = search_text(corpus.code, corpus.clones, "sample", "SECRET")
+
+    assert hidden == unknown | {"repo_id": "secret-manual"}
+    assert hidden["status"] == "unknown_repo" and hidden["matches"] == []
+    assert found["status"] == "empty" and found["revision"] == corpus.revision
+    assert not leaked(found)
+    assert all("secret-manual" not in root for root in corpus.opened)
+    assert corpus.embedded == []
+
+
+def test_search_text_answers_retry_when_the_index_moves(corpus):
+    from juena_rag.store.code import CodeStore
+
+    class Moving(CodeStore):
+        def get_structure(self, source_id, *, revision=None):
+            if revision is not None:
+                return None
+            return super().get_structure(source_id)
+
+    answer = search_text(Moving(corpus.store), corpus.clones, "sample", "calculate")
+
+    assert answer["status"] == "retry" and answer["matches"] == []
+
+
+def lines_of(clones, revision, path):
+    text = IndexedSource(clones / "sample", revision).read(path)
+    assert text is not None
+    return text.removesuffix("\n").split("\n")
+
+
+def test_search_text_finds_committed_lines_as_read_file_numbers_them(clone):
+    clones, revision = clone
+
+    answer = search_text(FakeStore(revision), clones, "sample", "return run(")
+
+    assert answer["status"] == "ok" and answer["revision"] == revision
+    assert answer["truncated"] is False
+    assert [(m["path"], m["start_line"]) for m in answer["matches"]] == [
+        ("/repos/sample/cpkg/task.py", 4),
+        ("/repos/sample/job.py", 4),
+        ("/repos/sample/rest.py", 5),
+        ("/repos/sample/shadow.py", 3),
+        ("/repos/sample/star.py", 5),
+    ]
+    for match in answer["matches"]:
+        path = match["path"].removeprefix("/repos/sample/")
+        line = lines_of(clones, revision, path)[match["start_line"] - 1]
+        assert match["excerpt"] == line and match["end_line"] == match["start_line"]
+        column = match["column"] - 1
+        assert line[column : column + len("return run(")] == "return run("
+        assert match["truncated"] is False
+        shown = read_file(
+            FakeStore(revision),
+            clones,
+            match["path"],
+            offset=match["start_line"] - 1,
+            limit=1,
+            expected_revision=answer["revision"],
+        )
+        assert shown["content"].split("\t", 1)[1] == match["excerpt"]
+
+
+@pytest.mark.parametrize(
+    "text,listed",
+    [
+        ("lib.py", None),  # only the link's target: a link is never listed
+        ("x = 1", "big.py"),  # only in big.py, over the 512 KiB read-file serves
+        ("EDITED", None),  # only in the folder's edited lib.py
+        ("UNTRACKED", None),  # only in an untracked file
+    ],
+)
+def test_a_file_read_file_refuses_contributes_neither_name_nor_line(
+    clone, text, listed
+):
+    clones, revision = clone
+    source = IndexedSource(clones / "sample", revision)
+    # big.py is in the commit and holds the text: only the size rule keeps it out.
+    assert [e.path for e in source.grep(text, source.files())] == (
+        [listed] if listed else []
+    )
+
+    answer = search_text(FakeStore(revision), clones, "sample", text)
+
+    assert answer["status"] == "empty" and answer["matches"] == []
+    serialised = json.dumps(answer)
+    for refused in ("link.py", "big.py", "untracked.py", "EDITED", "UNTRACKED"):
+        assert refused not in serialised
+
+
+def test_the_committed_text_is_found_where_the_folder_differs(clone):
+    clones, revision = clone
+
+    answer = search_text(FakeStore(revision), clones, "sample", "def calculate(q):")
+
+    assert [(m["path"], m["start_line"]) for m in answer["matches"]] == [
+        ("/repos/sample/lib.py", 1)
+    ]
+
+
+def test_search_text_caps_matches_per_file_and_in_all(clone, monkeypatch):
+    clones, revision = clone
+
+    per_file = search_text(FakeStore(revision), clones, "sample", "calc(q)")
+    monkeypatch.setattr(evidence_module, "MAX_MATCHES", 3)
+    in_all = search_text(FakeStore(revision), clones, "sample", "double Fq(")
+
+    # pkg/job.py has 40 matching lines; five are shown, then pkg/lib.py's one.
+    assert [(m["path"], m["start_line"]) for m in per_file["matches"]] == [
+        *(("/repos/sample/pkg/job.py", n) for n in range(3, 8)),
+        ("/repos/sample/pkg/lib.py", 1),
+    ]
+    assert per_file["truncated"] is True
+    assert len(in_all["matches"]) == 3 and in_all["truncated"] is True
+
+
+def test_narrowing_to_one_file_shows_more_than_the_per_file_cap(clone, monkeypatch):
+    clones, revision = clone
+
+    whole = search_text(
+        FakeStore(revision), clones, "sample", "calc(q)", path_glob="pkg/job.py"
+    )
+    monkeypatch.setattr(evidence_module, "MAX_MATCHES", 10)
+    capped = search_text(
+        FakeStore(revision), clones, "sample", "calc(q)", path_glob="pkg/job.py"
+    )
+
+    # All 40 lines; with a lower cap in all, that cap, and the cut reported.
+    assert [m["start_line"] for m in whole["matches"]] == list(range(3, 43))
+    assert whole["truncated"] is False
+    assert len(capped["matches"]) == 10 and capped["truncated"] is True
+
+
+def test_search_text_reports_no_cut_when_everything_fits(clone, monkeypatch):
+    clones, revision = clone
+    monkeypatch.setattr(evidence_module, "MAX_MATCHES", 1)
+
+    answer = search_text(FakeStore(revision), clones, "sample", "namespace Model")
+
+    assert len(answer["matches"]) == 1 and answer["truncated"] is False
+
+
+def test_path_glob_narrows_the_files(clone):
+    clones, revision = clone
+
+    def paths(glob):
+        answer = search_text(
+            FakeStore(revision), clones, "sample", "Fq(", path_glob=glob
+        )
+        return {m["path"].removeprefix("/repos/sample/") for m in answer["matches"]}
+
+    assert paths("*.py") == {"example.py"}
+    assert paths("models/*") == {f"models/model_{i}.c" for i in range(5)} | {
+        "models/model_5.c"
+    }
+    assert paths("sphere.c") == {"sphere.c"}
+    assert paths("nowhere/*") == set()
+
+
+def test_a_long_line_shows_a_window_around_its_match(clone):
+    clones, revision = clone
+    text = '"}'
+
+    answer = search_text(FakeStore(revision), clones, "sample", text)
+
+    (match,) = answer["matches"]
+    line = lines_of(clones, revision, "long_line.json")[0]
+    assert match["path"] == "/repos/sample/long_line.json" and len(line) > 10_000
+    assert match["truncated"] is True and answer["truncated"] is False
+    assert len(match["excerpt"]) == evidence_module.MAX_MATCH_CHARS
+    assert match["excerpt"] in line and text in match["excerpt"]
+    column = match["column"] - 1
+    assert line[column : column + len(text)] == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "calculate",  # also in readable files
+        "def calculate(q):",  # only in the missing one: git skips it and answers 0
+    ],
+)
+def test_a_missing_file_object_makes_search_text_answer_missing_commit(clone, text):
+    clones, revision = clone
+    root = clones / "sample"
+    blob = git(root, "rev-parse", f"{revision}:lib.py").strip()
+    (root / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+
+    answer = search_text(FakeStore(revision), clones, "sample", text)
+
+    assert answer["status"] == "missing_commit" and answer["matches"] == []
+    assert str(clones) not in json.dumps(answer)
+
+
+@pytest.mark.parametrize(
+    "text,glob",
+    [
+        ("", ""),
+        ("   ", ""),
+        ("two\nlines", ""),
+        ("tab\there", ""),
+        ("x" * 201, ""),
+        ("replacement \ufffd", ""),
+        ("calculate", "*" * 201),
+        ("calculate", "bad\nglob"),
+    ],
+)
+def test_a_malformed_search_is_refused(clone, text, glob):
+    clones, revision = clone
+
+    with pytest.raises(BadArgument):
+        search_text(FakeStore(revision), clones, "sample", text, path_glob=glob)
+
+
+def found_paths(answer: dict) -> list[str]:
+    return [m["path"].removeprefix("/repos/sample/") for m in answer["matches"]]
+
+
+def attribute_repository(root: Path) -> str:
+    """Two text files and one holding a NUL; committed attributes call it binary."""
+    return a_commit(
+        root,
+        {
+            ".gitattributes": "*.bin -diff\n",
+            "plain.py": "needle = 1\n",
+            "marked.py": "needle = 2\n",
+            "data.bin": "needle\x00 inside\n",
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "where,attributes",
+    [
+        # Uncommitted: the folder's own attributes file.
+        (".gitattributes", "*.bin diff\n*.py -diff\n"),
+        # The clone's local attributes, never in any commit.
+        (".git/info/attributes", "*.py binary\n*.bin diff\n"),
+        # An invalid line: git warns on stderr while it decides what is binary.
+        (".gitattributes", "!*.py -diff\n"),
+    ],
+)
+def test_attributes_outside_the_commit_do_not_change_a_search(
+    tmp_path, where, attributes
+):
+    clones = tmp_path / "clones"
+    revision = attribute_repository(clones / "sample")
+    before = search_text(FakeStore(revision), clones, "sample", "needle")
+    (clones / "sample" / where).write_text(attributes)
+
+    after = search_text(FakeStore(revision), clones, "sample", "needle")
+
+    assert found_paths(before) == found_paths(after) == ["marked.py", "plain.py"]
+    assert after == before
+    assert "\x00" not in json.dumps(after) and "\\u0000" not in json.dumps(after)
+
+
+def test_a_later_checkout_does_not_change_a_search(tmp_path):
+    clones = tmp_path / "clones"
+    root = clones / "sample"
+    revision = attribute_repository(root)
+    before = search_text(FakeStore(revision), clones, "sample", "needle")
+    write(root, {".gitattributes": "*.bin diff\n*.py -diff\n"})
+    git(root, "commit", "--all", "--message", "attributes changed")
+
+    after = search_text(FakeStore(revision), clones, "sample", "needle")
+
+    assert git(root, "rev-parse", "HEAD").strip() != revision
+    assert after == before and found_paths(after) == ["marked.py", "plain.py"]
+
+
+def a_long_path_repository(root: Path) -> tuple[str, str, str]:
+    """A commit with a path whose public form is 1,024 characters, and one of 1,025.
+
+    Made with git's plumbing: no file system takes such paths in a folder.
+    """
+    a_commit(root, {"short.py": "nothing here\n"})
+    base = ("d" * 200 + "/") * 5
+    prefix = len("/repos/sample/")
+    kept = base + "k" * (1024 - prefix - len(base))
+    refused = base + "r" * (1025 - prefix - len(base))
+    contents = {kept: "needle\n" * 7, refused: "needle REFUSED-TEXT\n"}
+    for path, text in contents.items():
+        blob = root / "blob.tmp"
+        blob.write_text(text)
+        object_id = git(root, "hash-object", "-w", str(blob)).strip()
+        git(root, "update-index", "--add", "--cacheinfo", f"100644,{object_id},{path}")
+        blob.unlink()
+    git(root, "commit", "--message", "long paths")
+    return git(root, "rev-parse", "HEAD").strip(), kept, refused
+
+
+def test_a_path_read_file_would_refuse_is_never_shown(tmp_path):
+    clones = tmp_path / "clones"
+    revision, kept, refused = a_long_path_repository(clones / "sample")
+
+    answer = search_text(FakeStore(revision), clones, "sample", "needle")
+
+    assert len(f"/repos/sample/{kept}") == 1024 == evidence_module.MAX_PATH_CHARS
+    assert len(f"/repos/sample/{refused}") == 1025
+    # The refused file does not count as a second file: all seven lines show.
+    assert found_paths(answer) == [kept] * 7 and answer["truncated"] is False
+    serialised = json.dumps(answer)
+    assert refused not in serialised and "REFUSED-TEXT" not in serialised
+    shown = read_file(FakeStore(revision), clones, f"/repos/sample/{kept}")
+    assert shown["status"] == "ok"
+
+
+def test_text_that_looks_like_an_option_is_still_literal(clone):
+    clones, revision = clone
+
+    answer = search_text(FakeStore(revision), clones, "sample", "--version")
+
+    assert answer["status"] == "empty"
 
 
 # --------------------------------------------------------------------------- #

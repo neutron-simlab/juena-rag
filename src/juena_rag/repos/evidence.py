@@ -1,4 +1,5 @@
-"""What codes-mcp answers: find a repository, gather checked evidence, read a file.
+"""What codes-mcp answers: find a repository, gather checked evidence, search
+its text, read a file.
 
 Moved from juena-chatbot's research and search tools, without the chatbot's
 model selector: over MCP the calling agent is the model, so every checked
@@ -28,6 +29,9 @@ caller acts on differently:
 """
 
 import re
+import unicodedata
+from fnmatch import fnmatchcase
+from itertools import islice
 from pathlib import Path, PurePosixPath
 
 from juena_rag.repos.calls import Targets, call_candidates
@@ -39,7 +43,7 @@ from juena_rag.repos.declarations import (
     definition_candidates,
     lookup_names,
 )
-from juena_rag.repos.source import DEFAULT_MAX_BYTES, GitError, IndexedSource
+from juena_rag.repos.source import DEFAULT_MAX_BYTES, Entry, GitError, IndexedSource
 from juena_rag.schema.models import SearchHit
 from juena_rag.store.base import ReadableStore
 
@@ -70,6 +74,22 @@ MAX_LINES = 500
 MAX_LINE_CHARS = 2000
 
 MAX_REPOSITORIES = 50
+
+#: ``search-text``: the longest text and glob, matches per answer and per file,
+#: and characters shown of one matching line.
+MAX_TEXT_CHARS = 200
+MAX_GLOB_CHARS = 200
+MAX_MATCHES = 50
+MAX_MATCHES_PER_FILE = 5
+MAX_MATCH_CHARS = 500
+
+#: The longest ``/repos/<repo_id>/<path>`` read-file takes, so the longest any
+#: tool shows: search-text leaves out a file whose path is longer.
+MAX_PATH_CHARS = 1024
+
+#: search-text reads candidate files in groups of this many bytes, so a search
+#: that has its matches early stops having read little more.
+SEARCH_READ_BYTES = 1024 * 1024
 
 
 class BadArgument(ValueError):
@@ -479,6 +499,161 @@ def _checked_excerpt(
         "excerpt": excerpt[:MAX_EXCERPT_CHARS],
         "truncated": len(excerpt) > MAX_EXCERPT_CHARS,
         "is_doc": bool(extra.get("is_doc")),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# search-text
+# --------------------------------------------------------------------------- #
+
+
+def search_text(
+    store: ReadableStore,
+    clones: Path,
+    repo_id: str,
+    text: str,
+    path_glob: str = "",
+) -> dict:
+    """Lines holding ``text``, literally, in one repository at its active commit.
+
+    Only files ``read-file`` would serve are searched: ordinary files the
+    commit lists, of at most 512 KiB, whose path fits :data:`MAX_PATH_CHARS`.
+    A link, a submodule, a larger file, a longer path or a file only in the
+    clone's folder contributes neither its name nor a line. A file holding a
+    NUL byte is skipped as binary, judged from the committed bytes alone, so
+    attributes in the clone's folder change nothing. Line numbers and text are
+    those ``read-file`` shows.
+
+    Args:
+        store: The reader; codes-mcp passes a code-only one.
+        clones: The directory holding one clone per repository id.
+        repo_id: The repository to search.
+        text: One line of text, matched exactly, case included.
+        path_glob: Only paths, relative to the repository's root, matching
+            this pattern, e.g. ``*.py`` or ``src/jscatter/*``; ``*`` also
+            matches ``/``. Empty for all.
+
+    Returns:
+        ``{"repo_id", "revision", "status", "truncated", "matches"}``, each
+        match ``{"path", "start_line", "end_line", "column", "excerpt",
+        "truncated"}``, in path then line order. ``truncated`` on the answer
+        means matches were left out: more than :data:`MAX_MATCHES` in all, or
+        more than :data:`MAX_MATCHES_PER_FILE` in one of several files; a search
+        that matches one file shows up to :data:`MAX_MATCHES` of its lines, so
+        ``path_glob`` can narrow a cut search. On a match, its ``excerpt``
+        shows only part of a long line, around the match at ``column``
+        (counted from 1).
+
+    Raises:
+        BadArgument: If an argument is malformed.
+    """
+    if (
+        not text.strip()
+        or len(text) > MAX_TEXT_CHARS
+        # Lines are matched one at a time, so a line break never matches, and
+        # git and the decoded text would disagree on other control characters
+        # and on the replacement character that stands for undecodable bytes.
+        or any(unicodedata.category(ch) == "Cc" or ch == "\ufffd" for ch in text)
+    ):
+        raise BadArgument(
+            f"text must be one line of 1 to {MAX_TEXT_CHARS} characters, "
+            "not only spaces"
+        )
+    if len(path_glob) > MAX_GLOB_CHARS or any(
+        unicodedata.category(ch) == "Cc" for ch in path_glob
+    ):
+        raise BadArgument(f"path_glob must be at most {MAX_GLOB_CHARS} characters")
+
+    status, revision, source = _open(store, clones, repo_id)
+    answer = {
+        "repo_id": repo_id,
+        "revision": revision,
+        "status": status,
+        "truncated": False,
+        "matches": [],
+    }
+    if source is None:
+        return answer
+    try:
+        # The file rules first, so git searches nothing read-file would refuse.
+        searched = [
+            entry
+            for entry in source.files()
+            if entry.size <= DEFAULT_MAX_BYTES
+            and len(citation_path(repo_id, entry.path)) <= MAX_PATH_CHARS
+            and (not path_glob or fnmatchcase(entry.path, path_glob))
+        ]
+        matches, truncated = _matches(
+            source, source.grep(text, searched), repo_id, text
+        )
+    except GitError:
+        return answer | {"status": "missing_commit"}
+    # The index may have moved while the files were read.
+    if store.get_structure(repo_id, revision=revision) is None:
+        return answer | {"status": "retry"}
+    return answer | {
+        "status": "ok" if matches else "empty",
+        "truncated": truncated,
+        "matches": matches,
+    }
+
+
+def _matches(
+    source: IndexedSource, entries: list[Entry], repo_id: str, text: str
+) -> tuple[list[dict], bool]:
+    """The matching lines of ``entries``, and whether any were left out.
+
+    One file with matches shows up to :data:`MAX_MATCHES` of its lines; with
+    several, each shows up to :data:`MAX_MATCHES_PER_FILE`. Files are read in
+    order until the answer is known to be cut.
+    """
+    files: list[tuple[Entry, list[tuple[int, str]]]] = []
+    for entry, content in source.read_many(entries, batch_bytes=SEARCH_READ_BYTES):
+        if "\0" in content:
+            continue  # binary, judged from the commit's bytes alone
+        lines = content.split("\n")
+        # A final newline ends the last line; it does not start another.
+        if lines and lines[-1] == "":
+            lines.pop()
+        # One more than can be shown, to know whether any were left out.
+        found = list(
+            islice(
+                ((n, line) for n, line in enumerate(lines, 1) if text in line),
+                MAX_MATCHES + 1,
+            )
+        )
+        if not found:
+            continue
+        files.append((entry, found))
+        shown = sum(min(len(hits), MAX_MATCHES_PER_FILE) for _, hits in files)
+        if len(files) > 1 and shown > MAX_MATCHES:
+            break
+    per_file = MAX_MATCHES if len(files) == 1 else MAX_MATCHES_PER_FILE
+    kept = [(entry, line) for entry, found in files for line in found[:per_file]]
+    truncated = len(kept) > MAX_MATCHES or any(
+        len(found) > per_file for _, found in files
+    )
+    return [
+        _match(repo_id, entry, number, line, text)
+        for entry, (number, line) in kept[:MAX_MATCHES]
+    ], truncated
+
+
+def _match(repo_id: str, entry: Entry, number: int, line: str, text: str) -> dict:
+    """One matching line, or a window of a long one around its match."""
+    column = line.index(text)
+    excerpt, cut = line, False
+    if len(line) > MAX_MATCH_CHARS:
+        # The match itself always fits.
+        start = max(0, min(column - 100, len(line) - MAX_MATCH_CHARS))
+        excerpt, cut = line[start : start + MAX_MATCH_CHARS], True
+    return {
+        "path": citation_path(repo_id, entry.path),
+        "start_line": number,
+        "end_line": number,
+        "column": column + 1,
+        "excerpt": excerpt,
+        "truncated": cut,
     }
 
 

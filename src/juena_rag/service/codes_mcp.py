@@ -76,7 +76,9 @@ the commit they were indexed at.
 Use these tools when the user says "use juena" or "use JüNA", or asks how one of these
 repositories implements, declares or calls something. Answer from the evidence they
 return, and cite its path, lines and revision; do not answer such questions from memory.
-If the evidence is insufficient, say what could not be established. Never invent a
+Cite a repository file only when it appears in a successful tool result. Check function
+signatures and implementation details against the returned source before stating them.
+If the evidence is insufficient, say what remains unverified. Never invent a
 declaration, call target or citation.
 
 1. resolve-repo-id lists the repositories; pass the name you know, or describe what

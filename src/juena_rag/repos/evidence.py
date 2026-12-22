@@ -84,7 +84,8 @@ MAX_MATCHES_PER_FILE = 5
 MAX_MATCH_CHARS = 500
 
 #: The longest ``/repos/<repo_id>/<path>`` read-file takes, so the longest any
-#: tool shows: search-text leaves out a file whose path is longer.
+#: tool shows: search-text leaves out a file whose path is longer, and
+#: query-repo a record with such a ``path`` or ``caller_path``.
 MAX_PATH_CHARS = 1024
 
 #: search-text reads candidate files in groups of this many bytes, so a search
@@ -267,6 +268,16 @@ def query_repo(
     # The index may have moved after the last row was read.
     if store.get_structure(repo_id, revision=revision) is None:
         return answer | {"status": "retry"}
+    # A citation read-file would refuse is no evidence: leave it out, as
+    # search-text leaves out such files.
+    evidence = [
+        record
+        for record in evidence
+        if all(
+            len(record.get(key) or "") <= MAX_PATH_CHARS
+            for key in ("path", "caller_path")
+        )
+    ]
     return answer | {
         "status": "ok" if evidence else "empty",
         "truncated": truncated,

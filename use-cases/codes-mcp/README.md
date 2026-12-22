@@ -3,7 +3,7 @@
 A LangChain agent that answers questions about JCNS code through codes-mcp, the
 MCP endpoint juena-rag serves at `/codes-mcp`. It is the example for anyone who
 wants their own agent, not Claude Code, to use JüNA's code: [`agent.py`](agent.py)
-connects with a personal key, discovers the three tools, puts the server's
+connects with a personal key, discovers the four tools, puts the server's
 instructions into its prompt and answers with citations.
 
 It runs the stack juena-core runs: `langchain.mcp`'s `MCPAdapter`, `create_agent`,

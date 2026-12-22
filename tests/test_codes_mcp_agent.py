@@ -37,7 +37,7 @@ from juena_rag.repos import evidence as evidence_module
 
 pytestmark = [needs_git, pytest.mark.anyio]
 
-TOOLS = {"resolve-repo-id", "query-repo", "read-file"}
+TOOLS = {"resolve-repo-id", "query-repo", "search-text", "read-file"}
 
 AGENT_PATH = Path(__file__).parent.parent / "use-cases" / "codes-mcp" / "agent.py"
 _spec = importlib.util.spec_from_file_location("codes_mcp_agent", AGENT_PATH)
@@ -350,6 +350,9 @@ async def test_the_tools_show_the_model_their_arguments(fresh):
         "expected_revision",
     }
     assert read["required"] == ["file_path"]
+    search = schemas["search-text"]
+    assert set(search["properties"]) == {"repo_id", "text", "path_glob"}
+    assert search["required"] == ["repo_id", "text"]
 
 
 async def test_a_url_carrying_a_key_stays_out_of_the_error():

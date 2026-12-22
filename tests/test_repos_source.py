@@ -224,3 +224,76 @@ def test_decoding_matches_reading_text_from_disk(tmp_path):
     assert decode(raw) == (tmp_path / "f.txt").read_text(
         encoding="utf-8", errors="replace"
     )
+
+
+def test_grep_is_literal_and_reads_the_commit(tmp_path):
+    revision = a_commit(
+        tmp_path,
+        {
+            "a.py": "pattern = r'a.b*'\n",
+            "b.py": "axbbb = 1\n",
+            "dir: with colon/c.py": "-e = 'a.b*'\n",
+        },
+    )
+    write(tmp_path, {"a.py": "edited\n", "untracked.py": "a.b*\n"})
+
+    source = IndexedSource(tmp_path, revision)
+
+    def grep(text):
+        return [entry.path for entry in source.grep(text, source.files())]
+
+    # Regular-expression characters, and a leading dash, match only themselves.
+    assert grep("a.b*") == ["a.py", "dir: with colon/c.py"]
+    assert grep("-e =") == ["dir: with colon/c.py"]
+    assert grep("nothing like this") == []
+    assert grep("edited") == []
+
+
+def test_grep_searches_only_the_entries_given(tmp_path, monkeypatch):
+    files = {f"f{i}.py": "same = 1\n" for i in range(7)}
+    revision = a_commit(tmp_path, files | {"skip.py": "same = 1\n"})
+    source = IndexedSource(tmp_path, revision)
+    given = [entry for entry in source.files() if entry.path != "skip.py"]
+    # Given in reverse: the answer keeps the order given.
+    given.reverse()
+
+    whole = source.grep("same", given)
+    monkeypatch.setattr(source_module, "_GREP_PATHS", 2)
+    grouped = source.grep("same", given)
+
+    assert whole == grouped == given
+    assert source.grep("same", []) == []
+
+
+def test_grep_refuses_entries_from_another_commit(tmp_path):
+    first = a_commit(tmp_path, {"a.py": "a = 1\n"})
+    write(tmp_path, {"a.py": "a = 2\n"})
+    git(tmp_path, "commit", "--all", "--message", "two")
+    second = IndexedSource(tmp_path, git(tmp_path, "rev-parse", "HEAD").strip())
+
+    with pytest.raises(ValueError, match="was listed at"):
+        second.grep("a", IndexedSource(tmp_path, first).files())
+
+
+def test_read_many_in_small_batches_keeps_order(tmp_path):
+    files = {f"f{i}.py": f"value = {i}\n" * (i + 1) for i in range(5)}
+    revision = a_commit(tmp_path, files)
+    source = IndexedSource(tmp_path, revision)
+
+    read = [
+        (e.path, text) for e, text in source.read_many(source.files(), batch_bytes=1)
+    ]
+
+    assert read == sorted(files.items())
+
+
+def test_grep_over_a_missing_object_raises(tmp_path):
+    revision = a_commit(tmp_path, {"a.py": "a = 1\n", "b.py": "b = 1\n"})
+    source = IndexedSource(tmp_path, revision)
+    # Listed while the clone was whole; then b.py's object goes missing.
+    entries = source.files()
+    missing = entries[1].object_id
+    (tmp_path / ".git" / "objects" / missing[:2] / missing[2:]).unlink()
+
+    with pytest.raises(source_module.GitError):
+        source.grep("= 1", entries)

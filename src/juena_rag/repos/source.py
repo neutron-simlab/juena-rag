@@ -13,7 +13,7 @@ its exit status checked.
 import os
 import re
 import subprocess
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -28,6 +28,10 @@ _COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 _TIMEOUT_SECONDS = 30
 # How much one batch read may return, so each call stays well within the deadline.
 _BATCH_BYTES = 16 * 1024 * 1024
+# Paths per `git grep` call, and their bytes on its command line: far below any
+# system's argument limit.
+_GREP_PATHS = 1000
+_GREP_PATH_BYTES = 64 * 1024
 
 
 @dataclass(frozen=True)
@@ -136,17 +140,88 @@ class IndexedSource:
             return None
         return decode(self._git("cat-file", "blob", found.object_id))
 
-    def read_many(self, entries: Iterable[Entry]) -> Iterator[tuple[Entry, str]]:
+    def grep(self, text: str, entries: Sequence[Entry]) -> list[Entry]:
+        """The entries whose bytes hold ``text``, in the order given.
+
+        Literal and case-sensitive, at the commit, never the folder. Only the
+        given entries are searched, a group of paths per ``git grep`` call, so
+        git never reads a file the caller has ruled out. Binary files are not
+        skipped: whether a file counts as binary is left to the caller, since
+        git would decide that from attributes outside the commit.
+
+        Raises:
+            ValueError: If an entry was listed from another commit.
+            GitError: If git fails or stalls, or cannot read one of the files.
+        """
+        by_path: dict[str, Entry] = {}
+        for entry in entries:
+            if entry.revision != self.revision:
+                raise ValueError(
+                    f"{entry.path!r} was listed at {entry.revision}, "
+                    f"not {self.revision}"
+                )
+            by_path[entry.path] = entry
+        found: set[str] = set()
+        group: list[str] = []
+        size = 0
+        for path in by_path:
+            length = len(path.encode("utf-8")) + 1
+            if group and (
+                len(group) >= _GREP_PATHS or size + length > _GREP_PATH_BYTES
+            ):
+                found.update(self._grep_group(text, group))
+                group, size = [], 0
+            group.append(path)
+            size += length
+        if group:
+            found.update(self._grep_group(text, group))
+        return [entry for path, entry in by_path.items() if path in found]
+
+    def _grep_group(self, text: str, paths: list[str]) -> list[str]:
+        """The paths of ``paths`` whose files hold ``text``: one git call."""
+        output = self._git(
+            "grep",
+            "--fixed-strings",
+            "--files-with-matches",
+            # Search every file as text, so git never consults attributes to
+            # decide what is binary: a bad line there would warn on stderr.
+            "--text",
+            "-z",
+            "--no-color",
+            "--no-textconv",
+            "-e",
+            text,
+            self.revision,
+            "--",
+            *paths,
+            # git grep answers 1 when nothing matches, and 0 when it could not
+            # read a file it skipped: only its stderr tells.
+            allowed=(0, 1),
+            quiet=True,
+        )
+        prefix = f"{self.revision}:".encode("ascii")
+        return [
+            record.removeprefix(prefix).decode("utf-8", errors="replace")
+            for record in output.split(b"\0")
+            if record.startswith(prefix)
+        ]
+
+    def read_many(
+        self, entries: Iterable[Entry], *, batch_bytes: int | None = None
+    ) -> Iterator[tuple[Entry, str]]:
         """The text of each entry, in order.
 
-        Read in groups of up to 16 MiB, each one ``git cat-file --batch`` call
-        that finishes, within the deadline, before its files are handed over. So
-        the time a caller spends between files never counts against git.
+        Read in groups of up to ``batch_bytes`` (16 MiB by default), each one
+        ``git cat-file --batch`` call that finishes, within the deadline, before
+        its files are handed over. So the time a caller spends between files
+        never counts against git, and a caller that stops early has read at most
+        one group more than it used.
 
         Raises:
             ValueError: If an entry was listed from another commit.
             GitError: If git fails, stalls, or cannot produce an entry's file.
         """
+        limit = batch_bytes or _BATCH_BYTES
         group: list[Entry] = []
         size = 0
         for entry in entries:
@@ -155,7 +230,7 @@ class IndexedSource:
                     f"{entry.path!r} was listed at {entry.revision}, "
                     f"not {self.revision}"
                 )
-            if group and size + entry.size > _BATCH_BYTES:
+            if group and size + entry.size > limit:
                 yield from self._read_group(group)
                 group, size = [], 0
             group.append(entry)
@@ -204,8 +279,19 @@ class IndexedSource:
             revision=self.revision,
         )
 
-    def _git(self, *arguments: str, input: bytes | None = None) -> bytes:
+    def _git(
+        self,
+        *arguments: str,
+        input: bytes | None = None,
+        allowed: tuple[int, ...] = (0,),
+        quiet: bool = False,
+    ) -> bytes:
         """Run one git command within the deadline.
+
+        Args:
+            allowed: Exit statuses that are answers, not failures.
+            quiet: Take anything git writes to stderr as a failure, whatever
+                its exit status.
 
         Raises:
             GitError: If git fails or stalls; a stalled git is killed.
@@ -236,7 +322,7 @@ class IndexedSource:
                 f"`git {' '.join(arguments)}` in {self.root} took longer than "
                 f"{_TIMEOUT_SECONDS}s and was stopped"
             ) from None
-        if result.returncode != 0:
+        if result.returncode not in allowed or (quiet and result.stderr):
             message = result.stderr.decode(errors="replace").strip()
             raise GitError(
                 f"`git {' '.join(arguments)}` failed in {self.root} with exit "

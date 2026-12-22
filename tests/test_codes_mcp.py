@@ -1,4 +1,4 @@
-"""codes-mcp over real HTTP: keys, the three tools, limits, redaction, /v1 unchanged.
+"""codes-mcp over real HTTP: keys, the four tools, limits, redaction, /v1 unchanged.
 
 A real uvicorn server on a loopback port serves the whole app -- `/v1` and
 `/codes-mcp` -- with its lifespan, against the PostgreSQL test database and the
@@ -28,7 +28,7 @@ from juena_rag.service.codes_mcp import CallBudget, fit, fit_lines
 
 pytestmark = needs_git
 
-TOOLS = {"resolve-repo-id", "query-repo", "read-file"}
+TOOLS = {"resolve-repo-id", "query-repo", "search-text", "read-file"}
 LIST_TOOLS = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
 MCP_HEADERS = {
     "Accept": "application/json, text/event-stream",
@@ -236,12 +236,18 @@ def test_every_bad_key_gets_401(served, spoil):
     assert key not in response.text and key not in str(response.headers)
 
 
-def test_a_valid_key_lists_exactly_the_three_read_only_tools(served):
+def test_a_valid_key_lists_exactly_the_four_read_only_tools(served):
     response = post(served, LIST_TOOLS, Authorization=f"Bearer {served.key}")
 
     assert response.status_code == 200
     tools = response.json()["result"]["tools"]
     assert {tool["name"] for tool in tools} == TOOLS
+    # read-file takes exactly the paths search-text and query-repo may show.
+    (read,) = [tool for tool in tools if tool["name"] == "read-file"]
+    assert (
+        read["inputSchema"]["properties"]["file_path"]["maxLength"]
+        == evidence_module.MAX_PATH_CHARS
+    )
     for tool in tools:
         assert tool["annotations"]["readOnlyHint"] is True
         # So "use juena" in a prompt finds them, the way "use context7" does.
@@ -269,7 +275,13 @@ def test_the_instructions_tell_a_client_when_to_use_juena(served):
     assert "Check function\nsignatures" in instructions
     # A stale expected_revision keeps answering retry, so retrying read-file alone
     # never recovers: the agent must refresh its evidence.
-    assert "if read-file returns retry, repeat query-repo" in instructions
+    assert (
+        "if read-file returns retry, repeat query-repo or search-text" in instructions
+    )
+    assert "search-text finds the lines holding an exact text" in instructions
+    assert "A text match alone does not establish\n   a call relationship" in (
+        instructions
+    )
 
 
 @pytest.mark.anyio
@@ -298,7 +310,7 @@ async def test_a_key_revoked_between_calls_stops_the_next_call(served, monkeypat
 
 
 # --------------------------------------------------------------------------- #
-# The three tools, end to end
+# The four tools, end to end
 # --------------------------------------------------------------------------- #
 
 
@@ -335,6 +347,31 @@ async def test_resolve_query_and_read_agree_at_one_commit(served):
 
 
 @pytest.mark.anyio
+async def test_search_and_read_agree_at_one_commit(served):
+    async with a_client(served) as client:
+        found = await call(
+            client,
+            "search-text",
+            repo_id="sample",
+            text="def step(self, q):",
+            path_glob="*.py",
+        )
+        match = found["matches"][0]
+        lines = await call(
+            client,
+            "read-file",
+            file_path=match["path"],
+            offset=match["start_line"] - 1,
+            limit=1,
+            expected_revision=found["revision"],
+        )
+
+    assert found["status"] == "ok" and found["revision"] == served.corpus.revision
+    assert (match["path"], match["start_line"]) == ("/repos/sample/job.py", 3)
+    assert lines["content"].split("\t", 1)[1] == match["excerpt"]
+
+
+@pytest.mark.anyio
 async def test_the_manual_is_unreachable_through_every_tool(served):
     async with a_client(served) as client:
         answers = [
@@ -343,13 +380,16 @@ async def test_the_manual_is_unreachable_through_every_tool(served):
                 client, "query-repo", repo_id="secret-manual", query="calculate"
             ),
             await call(client, "read-file", file_path="/repos/secret-manual/secret.py"),
+            await call(
+                client, "search-text", repo_id="secret-manual", text="SECRET-CLONE"
+            ),
         ]
 
     listed = {repository["repo_id"] for repository in answers[0]["repositories"]}
     assert listed == {"sample"}
     # Neither the manual's text, its description, nor its clone's file.
     assert "SECRET" not in json.dumps(answers)
-    assert answers[1]["status"] == answers[2]["status"] == "unknown_repo"
+    assert {answer["status"] for answer in answers[1:]} == {"unknown_repo"}
 
 
 @pytest.mark.anyio
@@ -361,6 +401,8 @@ async def test_a_bad_argument_is_refused_with_our_message(served):
             await call(
                 client, "query-repo", repo_id="sample", query="x", symbol="not a name"
             )
+        with pytest.raises(ToolError, match="text must be one line"):
+            await call(client, "search-text", repo_id="sample", text="a\nb")
 
 
 # --------------------------------------------------------------------------- #
@@ -404,6 +446,28 @@ async def test_query_repo_answers_fit_the_byte_budget(served, monkeypatch):
 
     assert len(json.dumps(answer, ensure_ascii=False).encode()) <= 1200
     assert answer["truncated"] is True and answer["evidence"]
+
+
+@pytest.mark.anyio
+async def test_search_text_answers_fit_the_byte_budget(served, monkeypatch):
+    monkeypatch.setattr(codes_mcp_module, "SEARCH_TEXT_MAX_BYTES", 700)
+
+    async with a_client(served) as client:
+        answer = await call(client, "search-text", repo_id="sample", text="Fq(")
+
+    assert len(json.dumps(answer, ensure_ascii=False).encode()) <= 700
+    assert answer["truncated"] is True and answer["matches"]
+    # The matches kept are the first ones, in path order.
+    paths = [match["path"] for match in answer["matches"]]
+    assert paths == sorted(paths)
+
+
+@pytest.mark.anyio
+async def test_search_text_embeds_nothing(served):
+    async with a_client(served) as client:
+        await call(client, "search-text", repo_id="sample", text="calculate")
+
+    assert served.corpus.embedded == []
 
 
 def test_fit_drops_the_lowest_ranked_items_first():

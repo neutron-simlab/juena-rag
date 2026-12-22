@@ -211,10 +211,11 @@ keeping the stored collection.
 
 ### 5. Serve the code repositories to agents (optional)
 
-codes-mcp gives MCP clients such as Claude Code, or your own agents, three
+codes-mcp gives MCP clients such as Claude Code, or your own agents, four
 read-only tools over the code repositories in the collection: `resolve-repo-id`,
-`query-repo` and `read-file`. Only sources stored as `code` are reachable, and
-every excerpt is read from git at the commit that was indexed. Anything ingested
+`query-repo`, `search-text` (exact text, such as a name or an error message) and
+`read-file`. Only sources stored as `code` are reachable, and every excerpt is
+read from git at the commit that was indexed. Anything ingested
 as `code` is therefore readable by every key holder and by the models their
 agents use.
 

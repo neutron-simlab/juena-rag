@@ -7,6 +7,7 @@ HTTP stack.
 """
 
 import os
+from functools import cached_property
 from typing import Any
 
 from juena_rag.embedding.base import (
@@ -17,7 +18,8 @@ from juena_rag.embedding.base import (
 )
 
 try:
-    from openai import OpenAI
+    import anyio
+    from openai import AsyncOpenAI, DefaultAsyncHttpxClient, OpenAI, Timeout
 except ImportError:  # pragma: no cover - depends on the install, not the code
     raise ImportError(
         "the Blablador client needs the `openai` package, which is not "
@@ -39,6 +41,32 @@ DEFAULT_DIMENSION = 4096
 #: What the endpoint reports as ``max_model_len``. Published for callers to size
 #: their chunks against; nothing here enforces it.
 DEFAULT_MAX_INPUT_TOKENS = 8192
+
+#: How much of a cancellable request's time connecting may take. It applies twice,
+#: to the TCP connection and again to the TLS handshake, so below half it usually
+#: fails with an error of its own before the caller cancels.
+_CONNECT_SHARE = 0.4
+
+
+async def _close_if_handshake_fails(request: Any) -> None:
+    """Have a request's connection closed if its TLS handshake is cancelled.
+
+    A request hook for the HTTP client. httpcore closes a connection whose handshake
+    raises an error, but not one that is cancelled: its socket would stay open, even
+    after the client is closed. The client's ``trace`` extension reports both. Direct
+    connections only: through an HTTP proxy, a cancelled handshake is not cleaned up.
+    """
+    connection: Any = None
+
+    async def trace(event: str, info: dict[str, Any]) -> None:
+        nonlocal connection
+        if event == "connection.connect_tcp.complete":
+            connection = info["return_value"]
+        elif event == "connection.start_tls.failed":
+            with anyio.CancelScope(shield=True):
+                await connection.aclose()
+
+    request.extensions["trace"] = trace
 
 
 class BlabladorEmbedder:
@@ -78,7 +106,10 @@ class BlabladorEmbedder:
                 wrapped as ``Instruct: {task}\\nQuery: {text}``. None (the
                 default) sends queries as they are. Only queries are affected,
                 so it can be turned on later without embedding the corpus again.
-            timeout: Seconds to wait for one request.
+            timeout: Seconds each wait on the network may take: to connect, and
+                for each piece of the response. Not a limit on the whole request,
+                which a slow response can exceed; for that, cancel
+                :meth:`embed_query_async`.
             max_retries: How many times a retryable failure is tried again, with
                 backoff. The SDK retries connection errors, 408, 409, 429 and
                 5xx, and never a 400.
@@ -93,12 +124,13 @@ class BlabladorEmbedder:
         )
         self.max_batch_texts = max_batch_texts
         self.query_instruction = query_instruction
-        self._client = client or OpenAI(
-            api_key=api_key,
-            base_url=base_url,
-            timeout=timeout,
-            max_retries=max_retries,
-        )
+        self._settings: dict[str, Any] = {
+            "api_key": api_key,
+            "base_url": base_url,
+            "timeout": timeout,
+            "max_retries": max_retries,
+        }
+        self._client = client or OpenAI(**self._settings)
 
     @classmethod
     def from_env(cls, **overrides: Any) -> "BlabladorEmbedder":
@@ -185,12 +217,61 @@ class BlabladorEmbedder:
                 vector.
             DimensionMismatchError: If the vector is not the configured width.
         """
+        return self._embed([self._question(text)])[0]
+
+    async def embed_query_async(self, text: str, within: float) -> list[float]:
+        """:meth:`embed_query` on an event loop, so that it can be cancelled.
+
+        Cancelling closes the connection and leaves nothing running, which makes
+        it the way to limit the whole request. Its connections are kept open for
+        the next question and belong to the event loop it first ran on: use it on
+        one loop, and :meth:`aclose` it there.
+
+        Args:
+            text: The question.
+            within: Seconds until the caller cancels. Connecting gives up sooner by
+                itself.
+
+        Returns:
+            The question's vector.
+
+        Raises:
+            MisalignedResponseError: If the response does not carry exactly one
+                vector.
+            DimensionMismatchError: If the vector is not the configured width.
+        """
+        timeout = self._settings["timeout"]
+        response = await self._async_client.embeddings.create(
+            input=[self._question(text)],
+            model=self.metadata.model,
+            timeout=Timeout(timeout, connect=min(timeout, within * _CONNECT_SHARE)),
+        )
+        return self._vectors(response, 1)[0]
+
+    @cached_property
+    def _async_client(self) -> AsyncOpenAI:
+        http = DefaultAsyncHttpxClient(
+            event_hooks={"request": [_close_if_handshake_fails]}
+        )
+        return AsyncOpenAI(**self._settings, http_client=http)
+
+    async def aclose(self) -> None:
+        """Close what :meth:`embed_query_async` opened, if anything.
+
+        Left to the garbage collector, it would be closed from whichever loop runs
+        then, and fail there. The embedder stays usable.
+        """
+        client = self.__dict__.pop("_async_client", None)
+        if client is not None:
+            await client.close()
+
+    def _question(self, text: str) -> str:
         if self.query_instruction:
-            text = f"Instruct: {self.query_instruction}\nQuery: {text}"
-        return self._embed([text])[0]
+            return f"Instruct: {self.query_instruction}\nQuery: {text}"
+        return text
 
     def _embed(self, block: list[str]) -> list[list[float]]:
-        """One request, put back into input order and checked for width.
+        """One request.
 
         ``dimensions`` is never passed: this endpoint rejects it outright, since
         the model behind the alias is not served with shortening enabled.
@@ -199,9 +280,13 @@ class BlabladorEmbedder:
             input=block,
             model=self.metadata.model,
         )
+        return self._vectors(response, len(block))
+
+    def _vectors(self, response: Any, count: int) -> list[list[float]]:
+        """A response's vectors, back in input order and checked for width."""
         vectors = take_in_order(
             [(item.index, list(item.embedding)) for item in response.data],
-            len(block),
+            count,
         )
         check_width(vectors, self.metadata.dimension)
         return vectors

@@ -20,6 +20,11 @@ caller acts on differently:
   it. The answer never names the clone's directory.
 - ``retry``: the index moved to another commit during the call.
 
+A call given a :class:`~juena_rag.deadline.Deadline` raises
+:class:`~juena_rag.deadline.OutOfTime` when it passes during git work, rather than
+answer with a status. The store's own waits are its business: codes-mcp passes one
+bound to the same deadline, from :meth:`~juena_rag.store.code.CodeStore.within`.
+
 ``truncated`` means the same thing at two levels:
 
 - On an answer: evidence was left out -- a count cap, the file cap, the
@@ -34,6 +39,7 @@ from fnmatch import fnmatchcase
 from itertools import islice
 from pathlib import Path, PurePosixPath
 
+from juena_rag.deadline import Deadline
 from juena_rag.repos.calls import Targets, call_candidates
 from juena_rag.repos.declarations import (
     IDENTIFIER,
@@ -173,6 +179,7 @@ def _open(
     clones: Path,
     repo_id: str,
     expected_revision: str | None = None,
+    deadline: Deadline | None = None,
 ) -> tuple[str, str | None, IndexedSource | None]:
     """Resolve the scope before any embedding or git work.
 
@@ -180,6 +187,7 @@ def _open(
         expected_revision: If given and the index has moved from it, answer
             ``retry`` before the clone is opened: the clone may not hold the
             new commit yet, and the caller's evidence is stale either way.
+        deadline: Given to the clone, so every git call stops by it.
 
     Returns:
         A status, the active revision, and the clone at it when the status is
@@ -195,7 +203,7 @@ def _open(
     if repo_id in {"", ".", ".."} or Path(repo_id).name != repo_id:
         return "missing_commit", revision, None
     try:
-        source = IndexedSource(clones / repo_id, revision)
+        source = IndexedSource(clones / repo_id, revision, deadline)
     except (ValueError, GitError):
         return "missing_commit", revision, None
     return "ok", revision, source
@@ -213,6 +221,7 @@ def query_repo(
     query: str,
     symbol: str = "",
     intent: str = "auto",
+    deadline: Deadline | None = None,
 ) -> dict:
     """Gather checked evidence from one repository at its active commit.
 
@@ -224,12 +233,14 @@ def query_repo(
         symbol: An exact name, e.g. ``Job.step``, or empty. For ``calls``, the
             calling function.
         intent: ``auto``, ``definition``, ``calls`` or ``documentation``.
+        deadline: When git must stop. None means its own limit per command.
 
     Returns:
         ``{"repo_id", "revision", "status", "truncated", "evidence"}``.
 
     Raises:
         BadArgument: If an argument is malformed.
+        OutOfTime: If ``deadline`` passes.
     """
     if intent not in INTENTS:
         raise BadArgument(f"intent must be one of {', '.join(INTENTS)}")
@@ -243,7 +254,7 @@ def query_repo(
     if symbol and (len(symbol) > MAX_SYMBOL_CHARS or not IDENTIFIER.fullmatch(symbol)):
         raise BadArgument("symbol must be one name such as Job.step, or empty")
 
-    status, revision, source = _open(store, clones, repo_id)
+    status, revision, source = _open(store, clones, repo_id, deadline=deadline)
     answer = {
         "repo_id": repo_id,
         "revision": revision,
@@ -524,6 +535,7 @@ def search_text(
     repo_id: str,
     text: str,
     path_glob: str = "",
+    deadline: Deadline | None = None,
 ) -> dict:
     """Lines holding ``text``, literally, in one repository at its active commit.
 
@@ -543,6 +555,7 @@ def search_text(
         path_glob: Only paths, relative to the repository's root, matching
             this pattern, e.g. ``*.py`` or ``src/jscatter/*``; ``*`` also
             matches ``/``. Empty for all.
+        deadline: When git must stop. None means its own limit per command.
 
     Returns:
         ``{"repo_id", "revision", "status", "truncated", "matches"}``, each
@@ -557,6 +570,7 @@ def search_text(
 
     Raises:
         BadArgument: If an argument is malformed.
+        OutOfTime: If ``deadline`` passes.
     """
     if (
         not text.strip()
@@ -575,7 +589,7 @@ def search_text(
     ):
         raise BadArgument(f"path_glob must be at most {MAX_GLOB_CHARS} characters")
 
-    status, revision, source = _open(store, clones, repo_id)
+    status, revision, source = _open(store, clones, repo_id, deadline=deadline)
     answer = {
         "repo_id": repo_id,
         "revision": revision,
@@ -680,6 +694,7 @@ def read_file(
     offset: int = 0,
     limit: int = 100,
     expected_revision: str | None = None,
+    deadline: Deadline | None = None,
 ) -> dict:
     """Numbered lines of one file at its repository's active commit.
 
@@ -692,6 +707,7 @@ def read_file(
         expected_revision: The revision the caller's evidence came from. If the
             index has moved since, the answer is ``retry``, never another
             commit's text.
+        deadline: When git must stop. None means its own limit per command.
 
     Returns:
         ``{"path", "revision", "status", "start_line", "end_line",
@@ -704,6 +720,7 @@ def read_file(
 
     Raises:
         BadArgument: If ``offset`` or ``limit`` is out of range.
+        OutOfTime: If ``deadline`` passes.
     """
     if offset < 0 or limit < 1:
         raise BadArgument("offset must be 0 or more, and limit 1 or more")
@@ -718,7 +735,9 @@ def read_file(
     if not file_path.startswith(prefix) or not repo_id:
         return answer
 
-    status, revision, source = _open(store, clones, repo_id, expected_revision)
+    status, revision, source = _open(
+        store, clones, repo_id, expected_revision, deadline
+    )
     answer |= {"status": status, "revision": revision}
     if source is None:
         return answer

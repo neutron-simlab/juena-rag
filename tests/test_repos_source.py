@@ -6,11 +6,13 @@ Every test builds a small git repository in a temporary folder.
 import os
 import shutil
 import subprocess
+import time
 
 import pytest
 from gitrepo import a_commit, git, needs_git, write
 
-from juena_rag.repos import IndexedSource, decode
+from juena_rag.deadline import Deadline, OutOfTime
+from juena_rag.repos import GitError, IndexedSource, decode
 from juena_rag.repos import source as source_module
 
 pytestmark = needs_git
@@ -297,3 +299,69 @@ def test_grep_over_a_missing_object_raises(tmp_path):
 
     with pytest.raises(source_module.GitError):
         source.grep("= 1", entries)
+
+
+# --------------------------------------------------------------------------- #
+# A deadline for the whole piece of work
+# --------------------------------------------------------------------------- #
+
+
+def test_a_git_call_running_into_the_deadline_is_stopped_as_out_of_time(
+    tmp_path, broken_batch_git
+):
+    revision = a_commit(tmp_path / "repo", {"a.py": "a = 1"})
+    source = IndexedSource(tmp_path / "repo", revision, Deadline(0.5))
+    broken_batch_git("exec sleep 5")
+
+    started = time.monotonic()
+    with pytest.raises(OutOfTime):
+        list(source.read_many(source.files()))
+
+    # Stopped at the deadline, not at git's own 30 s.
+    assert time.monotonic() - started < 3
+    assert not issubclass(OutOfTime, GitError)
+
+
+def test_no_git_starts_once_the_deadline_has_passed(tmp_path, monkeypatch):
+    revision = a_commit(tmp_path / "repo", {"a.py": "a = 1"})
+    deadline = Deadline(60)
+    source = IndexedSource(tmp_path / "repo", revision, deadline)
+    log = tmp_path / "git-calls"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    script = bin_dir / "git"
+    script.write_text(
+        f'#!/bin/sh\necho "$*" >> "{log}"\nexec "{shutil.which("git")}" "$@"\n'
+    )
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+    deadline.end = time.monotonic() - 1
+    with pytest.raises(OutOfTime):
+        source.files()
+    with pytest.raises(OutOfTime):
+        IndexedSource(tmp_path / "repo", revision, deadline)
+
+    assert not log.exists()
+
+
+def test_a_stall_well_before_the_deadline_is_still_a_git_error(
+    tmp_path, monkeypatch, broken_batch_git
+):
+    """Git's own limit, not the deadline, stopped it: the clone is at fault."""
+    revision = a_commit(tmp_path / "repo", {"a.py": "a = 1"})
+    source = IndexedSource(tmp_path / "repo", revision, Deadline(60))
+    monkeypatch.setattr(source_module, "_TIMEOUT_SECONDS", 0.5)
+    broken_batch_git("exec sleep 5")
+
+    with pytest.raises(GitError, match="longer than"):
+        list(source.read_many(source.files()))
+
+
+def test_a_deadline_does_not_change_what_is_read(tmp_path):
+    revision = a_commit(tmp_path, {"a.py": "a = 1\n"})
+
+    assert IndexedSource(tmp_path, revision, Deadline(60)) == IndexedSource(
+        tmp_path, revision
+    )
+    assert IndexedSource(tmp_path, revision, Deadline(60)).read("a.py") == "a = 1\n"

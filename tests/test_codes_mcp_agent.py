@@ -95,13 +95,17 @@ def fresh(store, database, tmp_path):
     #: Whether each key check passed, in order: one per HTTP request.
     checked: list[bool] = []
 
-    def check(key):
-        record = authenticate_in(store, key)
+    def check(key, deadline):
+        record = authenticate_in(store, key, deadline)
         checked.append(record is not None)
         return record
 
     server = create_codes_mcp(
-        CodeStore(store), clones, check_key=check, budget=CallBudget(1000)
+        CodeStore(store),
+        clones,
+        embedder=store._embedder,
+        check_key=check,
+        budget=CallBudget(1000),
     )
     issued = issue_key(database, owner="anna", name="agent test")
     database.commit()

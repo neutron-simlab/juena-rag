@@ -7,15 +7,19 @@ instead, so the text that is indexed, and later served, is exactly the commit's.
 Only ordinary files are read. Links (which can point outside the repository) and
 submodules are left out. No repository code runs: no hooks, filters or textconv,
 and no replacement objects or lazy fetches. Every git call has a deadline and
-its exit status checked.
+its exit status checked. A source may also carry a
+:class:`~juena_rag.deadline.Deadline` for the whole piece of work it serves, which
+then cuts each git call short.
 """
 
 import os
 import re
 import subprocess
 from collections.abc import Iterable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+
+from juena_rag.deadline import Deadline, OutOfTime
 
 #: The largest file :meth:`IndexedSource.read` returns unless told otherwise.
 DEFAULT_MAX_BYTES = 512 * 1024
@@ -70,16 +74,20 @@ class IndexedSource:
     Args:
         root: The clone's root directory.
         revision: The full id of a commit in it.
+        deadline: When the work this source serves must stop, if ever. Each git
+            call then gets at most the time left.
 
     Raises:
         ValueError: If ``revision`` is not a commit's own full id: a tree or a
             tag, a branch whose name looks like an id, or a shortened id of a
             longer hash.
         GitError: If git cannot find it.
+        OutOfTime: If ``deadline`` passes; from any method that runs git, too.
     """
 
     root: Path
     revision: str
+    deadline: Deadline | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         if not _COMMIT.fullmatch(self.revision):
@@ -295,7 +303,12 @@ class IndexedSource:
 
         Raises:
             GitError: If git fails or stalls; a stalled git is killed.
+            OutOfTime: If the source's deadline has passed, or passes while
+                git runs; git is then killed too.
         """
+        timeout = _TIMEOUT_SECONDS
+        if self.deadline is not None:
+            timeout = min(timeout, self.deadline.left())
         command = [
             "git",
             "--no-replace-objects",
@@ -309,7 +322,7 @@ class IndexedSource:
                 command,
                 input=input,
                 capture_output=True,
-                timeout=_TIMEOUT_SECONDS,
+                timeout=timeout,
                 # A partial clone would otherwise fetch a missing object.
                 env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
                 check=False,
@@ -318,6 +331,12 @@ class IndexedSource:
             # No git on the PATH, or it could not be started.
             raise GitError(f"`git` could not run: {error}") from None
         except subprocess.TimeoutExpired:
+            if timeout < _TIMEOUT_SECONDS:
+                # The deadline set the limit: the work ran out of time, and
+                # nothing says the clone is broken.
+                raise OutOfTime(
+                    f"`git {arguments[0]}` was stopped at the deadline"
+                ) from None
             raise GitError(
                 f"`git {' '.join(arguments)}` in {self.root} took longer than "
                 f"{_TIMEOUT_SECONDS}s and was stopped"

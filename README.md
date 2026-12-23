@@ -246,10 +246,17 @@ scientific code, use the juena tools.* For an agent of your own, see
 same endpoint.
 
 Each key may make `JUENA_RAG_MCP_CALLS_PER_MINUTE` tool calls a minute (60 by
-default), counted per process, so run a single worker. A revoked or expired key
-stops working on its next call. codes-mcp answers only to `localhost` and the
-names in `JUENA_RAG_MCP_ALLOWED_HOSTS`: behind a gateway, list the name clients
-use. Each call writes one line to stderr with the key's id, never the key.
+default), counted per process, so run a single worker. A request is stopped with
+an error 20 s after it arrives, whatever it is waiting for: a free worker thread,
+the database, git or the embedding, which may take at most 10 of the 20 and is
+not retried. A key that cannot be checked within 3 s gets a 503. Two network
+stalls are not covered: a client that sends its request slowly, which is for the
+gateway's timeouts to limit, and a database that stops answering without closing
+the connection. A revoked or expired key stops working on its next call.
+
+codes-mcp answers only to `localhost` and the names in
+`JUENA_RAG_MCP_ALLOWED_HOSTS`: behind a gateway, list the name clients use. Each
+call writes one line to stderr with the key's id, never the key.
 Without `JUENA_RAG_REPO_DIR` the service serves `/v1` alone, exactly as before.
 
 ## Bring your project's material

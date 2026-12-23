@@ -44,6 +44,12 @@ class FakeEmbedder:
     def embed_query(self, text: str) -> list[float]:
         return self._vector(text)
 
+    async def embed_query_async(self, text: str, within: float) -> list[float]:
+        return self.embed_query(text)
+
+    async def aclose(self) -> None:
+        pass
+
     def _vector(self, text: str) -> list[float]:
         # SHAKE-256 is a hash with a length you choose, so one call gives exactly
         # `dimension` bytes with no repeating pattern. Shifting and scaling puts

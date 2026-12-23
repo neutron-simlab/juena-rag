@@ -376,7 +376,14 @@ def _serve(*, host: str, port: int, log_level: str) -> int:
         )
         codes_mcp = None
         if settings.repo_dir:
-            codes_mcp = _codes_mcp(store, settings)
+            from juena_rag.service.codes_mcp import EMBED_SECONDS
+
+            # Its own client: a codes-mcp call must not wait out /v1's
+            # timeout and retries on a stalled embedding service.
+            codes_embedder = BlabladorEmbedder.from_env(
+                timeout=EMBED_SECONDS, max_retries=0
+            )
+            codes_mcp = _codes_mcp(store, settings, codes_embedder)
             if codes_mcp is None:
                 return 2
         application = create_app(
@@ -386,11 +393,17 @@ def _serve(*, host: str, port: int, log_level: str) -> int:
     return 0
 
 
-def _codes_mcp(store, settings):
-    """codes-mcp's app, or None after printing why it cannot be served."""
+def _codes_mcp(store, settings, embedder):
+    """codes-mcp's app, or None after printing why it cannot be served.
+
+    ``embedder`` embeds codes-mcp's questions; see
+    :func:`~juena_rag.service.codes_mcp.create_codes_mcp`.
+    """
     from functools import partial
 
     from juena_rag.service.codes_mcp import (
+        CALL_SECONDS,
+        EMBED_SECONDS,
         PATH,
         CallBudget,
         codes_mcp_app,
@@ -448,6 +461,7 @@ def _codes_mcp(store, settings):
     server = create_codes_mcp(
         CodeStore(store),
         clones,
+        embedder=embedder,
         check_key=partial(authenticate_in, store),
         budget=CallBudget(settings.mcp_calls_per_minute),
         descriptions=descriptions,
@@ -457,6 +471,7 @@ def _codes_mcp(store, settings):
     print(
         f"codes-mcp at {PATH}, clones in {clones}, "
         f"{settings.mcp_calls_per_minute} calls a minute per key, "
+        f"{CALL_SECONDS} s a call, at most {EMBED_SECONDS} of them to embed, "
         f"answering to {hosts}",
         flush=True,
     )

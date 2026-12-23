@@ -9,10 +9,11 @@ would skip the key check.
 
 import json
 import logging
+import os
 import socket
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -20,7 +21,15 @@ import pytest
 pytest.importorskip("fastmcp")
 
 import httpx
-from test_codes_query import FILES, corpus, needs_git  # noqa: F401
+import psycopg
+from fakes import FakeEmbedder
+from test_codes_query import (  # noqa: F401
+    FILES,
+    LOCK_SOURCES,
+    corpus,
+    locked,
+    needs_git,
+)
 
 from juena_rag.repos import evidence as evidence_module
 from juena_rag.service import codes_mcp as codes_mcp_module
@@ -74,28 +83,33 @@ def a_free_port() -> int:
 
 
 @pytest.fixture
-def served(corpus):  # noqa: F811 - the fixture imported above
-    """The whole service on a loopback port, and a key for it."""
+def served(corpus, request):  # noqa: F811 - the fixture imported above
+    """The whole service on a loopback port, and a key for it.
+
+    Parametrize it indirectly to give it a number of worker threads.
+    """
     from juena_rag.service.app import create_app
     from juena_rag.service.codes_mcp import codes_mcp_app, create_codes_mcp
     from juena_rag.store.keys import authenticate_in, issue_key
 
     checked: list[str] = []
 
-    def check(key):
+    def check(key, deadline):
         checked.append(key)
-        return authenticate_in(corpus.store, key)
+        return authenticate_in(corpus.store, key, deadline)
 
     budget = CallBudget(1000)
     server = create_codes_mcp(
         corpus.code,
         corpus.clones,
+        embedder=corpus.store._embedder,
         check_key=check,
         budget=budget,
         descriptions={"sample": "A sample repository", "secret-manual": "SECRET"},
     )
     app = create_app(
         corpus.store,
+        max_concurrency=getattr(request, "param", None),
         codes_mcp=codes_mcp_app(
             server,
             allowed_hosts=[GATEWAY],
@@ -430,6 +444,327 @@ async def test_the_call_budget_is_charged_before_any_embedding(served):
     assert len(served.corpus.embedded) == embedded
 
 
+# --------------------------------------------------------------------------- #
+# The deadline, from a request's arrival, whatever it waits for
+# --------------------------------------------------------------------------- #
+
+ASK = {
+    "resolve-repo-id": {},
+    "query-repo": {"repo_id": "sample", "query": "How is it run?"},
+    "search-text": {"repo_id": "sample", "text": "Fq"},
+    "read-file": {"file_path": "/repos/sample/lib.py"},
+}
+
+
+@pytest.fixture
+def audit():
+    """The per-call log lines."""
+    lines = Lines()
+    codes_mcp_module.logger.setLevel(logging.INFO)
+    codes_mcp_module.logger.addHandler(lines)
+    return lines.lines
+
+
+def milliseconds(line: str) -> int:
+    return int(line.split(" ms=")[1].split()[0])
+
+
+def ask(served, tool):
+    """Call one tool in a single HTTP request; its result and how long it took."""
+    body = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": tool, "arguments": ASK[tool]},
+    }
+    started = time.monotonic()
+    response = post(served, body, Authorization=f"Bearer {served.key}")
+    return response, time.monotonic() - started
+
+
+def is_stopped(response) -> bool:
+    result = response.json()["result"]
+    return result["isError"] and "stopped this call after" in str(result["content"])
+
+
+@pytest.mark.parametrize("tool", ASK)
+def test_a_call_behind_a_lock_on_the_index_is_stopped(served, monkeypatch, audit, tool):
+    monkeypatch.setattr(codes_mcp_module, "CALL_SECONDS", 0.5)
+
+    with locked(served.corpus.database, LOCK_SOURCES):
+        response, elapsed = ask(served, tool)
+
+    assert is_stopped(response) and elapsed < 2
+    assert audit[0].startswith(
+        f"codes-mcp key={served.key_id} tool={tool} outcome=timeout"
+    )
+    assert milliseconds(audit[0]) >= 500
+    assert not ask(served, tool)[0].json()["result"]["isError"]
+
+
+def test_an_answer_is_not_given_when_its_revision_check_cannot_finish(
+    served, monkeypatch, audit
+):
+    """The lock comes after the file is found, before the check that the index has
+    not moved: the text is ready, and still not returned."""
+    monkeypatch.setattr(codes_mcp_module, "CALL_SECONDS", 1)
+    opened = evidence_module._open
+
+    with ExitStack() as stack:
+
+        def then_locked(*args, **kwargs):
+            found = opened(*args, **kwargs)
+            stack.enter_context(locked(served.corpus.database, LOCK_SOURCES))
+            return found
+
+        monkeypatch.setattr(evidence_module, "_open", then_locked)
+        response, elapsed = ask(served, "read-file")
+
+    assert is_stopped(response) and elapsed < 3
+    assert "calculate" not in response.text
+
+
+def test_an_answer_that_is_ready_too_late_is_not_given(served, monkeypatch, audit):
+    """Nothing is waiting any more, so only the last look at the clock stops it."""
+    monkeypatch.setattr(codes_mcp_module, "CALL_SECONDS", 0.5)
+    resolve = evidence_module.resolve_repo_id
+
+    def slowly(*args, **kwargs):
+        found = resolve(*args, **kwargs)
+        time.sleep(0.6)
+        return found
+
+    monkeypatch.setattr(evidence_module, "resolve_repo_id", slowly)
+
+    response, _ = ask(served, "resolve-repo-id")
+
+    assert is_stopped(response) and "Sample" not in response.text
+    assert "outcome=timeout" in audit[0]
+
+
+@pytest.mark.parametrize("limit", ["KEY_SECONDS", "CALL_SECONDS"])
+def test_a_key_check_behind_a_lock_is_a_503_at_its_limit(served, monkeypatch, limit):
+    monkeypatch.setattr(codes_mcp_module, limit, 0.5)
+
+    with locked(served.corpus.database, "LOCK TABLE api_keys IN ACCESS EXCLUSIVE MODE"):
+        response, elapsed = ask(served, "read-file")
+
+    assert response.status_code == 503
+    assert response.text == codes_mcp_module.KEYS_UNAVAILABLE
+    assert 0.5 <= elapsed < 2
+    assert not ask(served, "read-file")[0].json()["result"]["isError"]
+
+
+def test_a_key_that_is_checked_too_late_opens_nothing(served, monkeypatch):
+    """Not even the list of tools, which no later look at the clock covers."""
+    from juena_rag.store import keys
+
+    checked = keys.authenticate
+
+    def slow(connection, key, deadline):
+        record = checked(connection, key)
+        time.sleep(0.4)
+        return record
+
+    monkeypatch.setattr(keys, "authenticate", slow)
+    listing = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    allowed = post(served, listing, Authorization=f"Bearer {served.key}")
+    monkeypatch.setattr(codes_mcp_module, "KEY_SECONDS", 0.3)
+    late = post(served, listing, Authorization=f"Bearer {served.key}")
+
+    assert len(allowed.json()["result"]["tools"]) == 4
+    assert late.status_code == 503 and late.text == codes_mcp_module.KEYS_UNAVAILABLE
+
+
+@pytest.mark.parametrize("served", [1], indirect=True)
+def test_a_request_is_not_kept_waiting_for_a_worker_v1_holds(served, monkeypatch):
+    """One worker thread, held by /v1: the request ends at the deadline, not when
+    /v1 does, and /v1 is not cut short."""
+    monkeypatch.setattr(codes_mcp_module, "CALL_SECONDS", 0.5)
+    release, held = threading.Event(), threading.Event()
+    listed = served.corpus.store.list_sources
+
+    def slow():
+        held.set()
+        release.wait(5)
+        return listed()
+
+    monkeypatch.setattr(served.corpus.store, "list_sources", slow)
+    v1 = []
+    slow_v1 = threading.Thread(
+        target=lambda: v1.append(httpx.get(f"{served.base}/v1/sources", timeout=30))
+    )
+    slow_v1.start()
+    assert held.wait(10)
+    try:
+        response, elapsed = ask(served, "read-file")
+        still_held = slow_v1.is_alive()
+    finally:
+        release.set()
+        slow_v1.join(10)
+
+    assert response.status_code == 503 and elapsed < 2 and still_held
+    assert served.checked == []
+    assert v1[0].status_code == 200
+    assert not ask(served, "read-file")[0].json()["result"]["isError"]
+
+
+@pytest.mark.anyio
+async def test_work_without_a_free_worker_never_starts():
+    import anyio
+    import anyio.to_thread
+
+    from juena_rag.deadline import Deadline, OutOfTime
+
+    release = threading.Event()
+    ran = []
+    elapsed = 0.0
+    limiter = anyio.to_thread.current_default_thread_limiter()
+    tokens = limiter.total_tokens
+    limiter.total_tokens = 1
+    try:
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(anyio.to_thread.run_sync, release.wait, 5)
+            await anyio.sleep(0.1)
+            started = time.monotonic()
+            with pytest.raises(OutOfTime):
+                await codes_mcp_module._in_worker(Deadline(0.3), ran.append, 1)
+            elapsed = time.monotonic() - started
+            release.set()
+    finally:
+        release.set()
+        limiter.total_tokens = tokens
+
+    assert 0.3 <= elapsed < 2 and ran == []
+
+
+def test_an_embedding_never_starts_after_the_deadline():
+    from juena_rag.deadline import Deadline, OutOfTime
+
+    class Asked(FakeEmbedder):
+        async def embed_query_async(self, text, within):
+            raise AssertionError("asked after the deadline")
+
+    with pytest.raises(OutOfTime):
+        codes_mcp_module._embed_from_worker(Deadline(0), Asked(), "How?")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("call_seconds", "embed_seconds"), [(20, 2), (2, 10)])
+async def test_a_stalled_tls_handshake_is_given_up_early(
+    monkeypatch, call_seconds, embed_seconds
+):
+    """Within less than half the time left, whichever limit is the nearer one, since
+    connecting and the handshake may each take that long."""
+    import openai
+    from embedserver import DIMENSION, silent_tls_server
+
+    from juena_rag.deadline import Deadline
+    from juena_rag.embedding.blablador import BlabladorEmbedder
+
+    monkeypatch.setattr(codes_mcp_module, "EMBED_SECONDS", embed_seconds)
+    with silent_tls_server() as (url, open_for):
+        embedder = BlabladorEmbedder(
+            api_key="unused", base_url=url, dimension=DIMENSION, max_retries=0
+        )
+        deadline = Deadline(call_seconds)
+        with pytest.raises(openai.APITimeoutError):
+            await codes_mcp_module._in_worker(
+                deadline,
+                codes_mcp_module._embed_from_worker,
+                deadline,
+                embedder,
+                "How?",
+            )
+
+        assert open_for.get(timeout=3) < 1  # less than half of the 2 s
+        await embedder.aclose()
+
+
+def test_a_query_someone_else_cancels_is_an_error_not_a_timeout(served, audit):
+    """Such as an administrator: the call had almost all its time left."""
+    database = served.corpus.database
+
+    def cancel_the_blocked_query():
+        # On a connection of its own: `database` holds the lock.
+        with psycopg.connect(os.environ["JUENA_RAG_TEST_DSN"]) as admin:
+            for _ in range(200):
+                if admin.execute(
+                    "SELECT pg_cancel_backend(pid) FROM pg_stat_activity"
+                    " WHERE %s = ANY(pg_blocking_pids(pid))",
+                    (database.info.backend_pid,),
+                ).fetchone():
+                    return
+                time.sleep(0.02)
+
+    with locked(database, LOCK_SOURCES):
+        admin = threading.Thread(target=cancel_the_blocked_query)
+        admin.start()
+        response, elapsed = ask(served, "read-file")
+        admin.join(10)
+
+    result = response.json()["result"]
+    assert result["isError"] and codes_mcp_module.FAILED in str(result["content"])
+    assert elapsed < 4
+    assert "outcome=error" in audit[0] and "error=QueryCanceled@" in audit[0]
+
+
+def test_the_embedding_client_is_closed_when_the_service_stops(corpus):  # noqa: F811
+    from embedserver import DIMENSION, embedding_server
+
+    from juena_rag.embedding.blablador import BlabladorEmbedder
+    from juena_rag.service.app import create_app
+    from juena_rag.service.codes_mcp import codes_mcp_app, create_codes_mcp
+    from juena_rag.store.keys import authenticate_in, issue_key
+
+    key = issue_key(corpus.database, owner="anna", name="test").key
+    corpus.database.commit()
+    with embedding_server() as embeddings:
+        embedder = BlabladorEmbedder(
+            api_key="unused", base_url=embeddings.url, dimension=DIMENSION
+        )
+        server = create_codes_mcp(
+            corpus.code,
+            corpus.clones,
+            embedder=embedder,
+            check_key=lambda token, by: authenticate_in(corpus.store, token, by),
+            budget=CallBudget(1000),
+        )
+        app = create_app(corpus.store, codes_mcp=codes_mcp_app(server))
+        with serving(app) as base:
+            running = SimpleNamespace(url=f"{base}/codes-mcp", key=key)
+            assert not ask(running, "query-repo")[0].json()["result"]["isError"]
+            client = embedder._async_client
+            assert embeddings.asked and not client.is_closed()
+
+    assert client.is_closed()
+
+
+def test_the_time_a_key_check_takes_counts_against_the_call(served, monkeypatch, audit):
+    """The deadline and the logged duration both start at arrival, not at the tool:
+    neither the check nor the tool is too slow alone."""
+    from juena_rag.store import keys
+
+    checked, resolve = keys.authenticate, evidence_module.resolve_repo_id
+
+    def slow_check(*args):
+        time.sleep(0.4)
+        return checked(*args)
+
+    def slow_tool(*args, **kwargs):
+        time.sleep(0.4)
+        return resolve(*args, **kwargs)
+
+    monkeypatch.setattr(keys, "authenticate", slow_check)
+    monkeypatch.setattr(evidence_module, "resolve_repo_id", slow_tool)
+    assert not ask(served, "resolve-repo-id")[0].json()["result"]["isError"]
+    monkeypatch.setattr(codes_mcp_module, "CALL_SECONDS", 0.6)
+    assert is_stopped(ask(served, "resolve-repo-id")[0])
+
+    assert [line.split("outcome=")[1].split()[0] for line in audit] == ["ok", "timeout"]
+    assert all(milliseconds(line) >= 800 for line in audit)
+
+
 def test_the_budget_frees_up_after_a_minute():
     now = [0.0]
     budget = CallBudget(2, clock=lambda: now[0])
@@ -583,7 +918,8 @@ def test_serve_refuses_codes_mcp_without_a_clone_directory(store, tmp_path, caps
     missing = tmp_path / "nowhere"
 
     assert (
-        _codes_mcp(store, settings_for(store, tmp_path, repo_dir=str(missing))) is None
+        _codes_mcp(store, settings_for(store, tmp_path, repo_dir=str(missing)), None)
+        is None
     )
     assert "is not a directory" in capsys.readouterr().err
 
@@ -596,7 +932,7 @@ def test_serve_refuses_codes_mcp_without_the_key_table(
     database.execute("DROP TABLE api_keys")
     database.commit()
 
-    assert _codes_mcp(store, settings_for(store, tmp_path)) is None
+    assert _codes_mcp(store, settings_for(store, tmp_path), None) is None
     assert "migrate_api_keys()" in capsys.readouterr().err
 
 
@@ -622,7 +958,9 @@ def test_serve_lists_descriptions_from_the_repository_config(
         lambda *a, **k: seen.update(k) or codes_mcp_module.FastMCP("x"),
     )
 
-    app = cli._codes_mcp(store, settings_for(store, tmp_path, repo_config=str(config)))
+    app = cli._codes_mcp(
+        store, settings_for(store, tmp_path, repo_config=str(config)), None
+    )
 
     assert app is not None
     assert seen["descriptions"] == {"sample": "Small-angle models"}
@@ -827,7 +1165,8 @@ def test_an_unreadable_repository_config_is_refused(store, tmp_path, capsys, con
         path.write_text(config)
 
     assert (
-        _codes_mcp(store, settings_for(store, tmp_path, repo_config=str(path))) is None
+        _codes_mcp(store, settings_for(store, tmp_path, repo_config=str(path)), None)
+        is None
     )
     assert "cannot be read" in capsys.readouterr().err
 
@@ -838,31 +1177,28 @@ def test_an_unreadable_repository_config_is_refused(store, tmp_path, capsys, con
 
 RUN_SERVE = """
 import sys
-sys.path.insert(0, {tests!r})
-from fakes import FakeEmbedder, FakeReranker
-import juena_rag.embedding.base as base
-import juena_rag.embedding.blablador as blablador
-import juena_rag.reranking.blablador as reranking
+import juena_rag.service.codes_mcp as codes_mcp
 
-blablador.BlabladorEmbedder.from_env = staticmethod(lambda: FakeEmbedder(dimension=8))
-reranking.BlabladorReranker.from_env = staticmethod(lambda: FakeReranker("x"))
-base.verify_dimension = lambda embedder: None
+codes_mcp.CALL_SECONDS, codes_mcp.EMBED_SECONDS = {call!r}, {embed!r}
 
 from juena_rag.service.cli import main
 sys.exit(main(["serve", "--port", {port!r}]))
 """
 
 
-def test_serve_writes_one_audit_line_per_call_with_its_default_logging(served):
-    import os
+@contextmanager
+def juena_rag_serve(served, embeddings, *, call=20, embed=10, **variables):
+    """The real ``juena-rag serve`` in a process of its own, embedding against
+    ``embeddings``. Yields where it is; its output is there once it has stopped."""
     import signal
     import subprocess
     import sys
-    from pathlib import Path
 
+    from embedserver import DIMENSION
     from psycopg.conninfo import make_conninfo
 
     namespace = served.corpus.database.execute("SELECT current_schema()").fetchone()[0]
+    served.corpus.database.commit()
     port = a_free_port()
     environment = os.environ | {
         "JUENA_RAG_DSN": make_conninfo(
@@ -870,55 +1206,136 @@ def test_serve_writes_one_audit_line_per_call_with_its_default_logging(served):
             options=f"-c search_path={namespace},public",
         ),
         "JUENA_RAG_REPO_DIR": str(served.corpus.clones),
-        "JUENA_RAG_MCP_CALLS_PER_MINUTE": "2",
+        "BLABLADOR_API_KEY": "unused",
+        "BLABLADOR_BASE_URL": embeddings.url,
+        "BLABLADOR_EMBEDDING_MODEL": "fake-embedder",
+        "BLABLADOR_EMBEDDING_DIMENSION": str(DIMENSION),
+        **variables,
     }
     environment.pop("JUENA_RAG_REPO_CONFIG", None)
-    script = RUN_SERVE.format(tests=str(Path(__file__).parent), port=str(port))
     process = subprocess.Popen(
-        [sys.executable, "-c", script],
+        [
+            sys.executable,
+            "-c",
+            RUN_SERVE.format(call=call, embed=embed, port=str(port)),
+        ],
         env=environment,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
-    url = f"http://127.0.0.1:{port}/codes-mcp"
-    body = {
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/call",
-        "params": {"name": "resolve-repo-id", "arguments": {}},
-    }
+    base = f"http://127.0.0.1:{port}"
+    running = SimpleNamespace(
+        base=base, url=f"{base}/codes-mcp", key=served.key, stdout="", stderr=""
+    )
     try:
         deadline = time.monotonic() + 30
         while True:
             try:
-                httpx.get(f"http://127.0.0.1:{port}/v1/health", timeout=1)
+                httpx.get(f"{base}/v1/health", timeout=1)
                 break
             except httpx.TransportError:
                 if time.monotonic() > deadline or process.poll() is not None:
                     raise RuntimeError("serve did not start") from None
                 time.sleep(0.1)
-        answers = [
-            httpx.post(
-                url,
-                json=body,
-                headers=MCP_HEADERS | {"Authorization": f"Bearer {served.key}"},
-                timeout=30,
-            ).json()["result"]["isError"]
-            for _ in range(3)
-        ]
+        embeddings.asked.clear()  # the width check at startup
+        yield running
     finally:
         process.send_signal(signal.SIGINT)
-        stdout, stderr = process.communicate(timeout=30)
+        running.stdout, running.stderr = process.communicate(timeout=30)
+
+
+def outcomes(running) -> list[str]:
+    return [
+        line.split("outcome=")[1].split()[0]
+        for line in running.stderr.splitlines()
+        if "codes-mcp key=" in line
+    ]
+
+
+def test_serve_writes_one_audit_line_per_call_with_its_default_logging(served):
+    from embedserver import embedding_server
+
+    with (
+        embedding_server() as embeddings,
+        juena_rag_serve(
+            served, embeddings, JUENA_RAG_MCP_CALLS_PER_MINUTE="2"
+        ) as running,
+    ):
+        answers = [
+            ask(running, "resolve-repo-id")[0].json()["result"]["isError"]
+            for _ in range(3)
+        ]
 
     assert answers == [False, False, True]
-    audit = [line for line in stderr.splitlines() if "codes-mcp key=" in line]
+    assert "20 s a call, at most 10 of them to embed" in running.stdout
+    audit = [line for line in running.stderr.splitlines() if "codes-mcp key=" in line]
     assert [line.split(" ms=")[0] for line in audit] == [
         f"INFO:     codes-mcp key={served.key_id} tool=resolve-repo-id outcome=ok",
         f"INFO:     codes-mcp key={served.key_id} tool=resolve-repo-id outcome=ok",
         f"INFO:     codes-mcp key={served.key_id} tool=resolve-repo-id outcome=limited",
     ]
-    assert served.key not in stdout + stderr
+    assert served.key not in running.stdout + running.stderr
+
+
+@pytest.mark.parametrize(
+    ("limits", "outcome", "message"),
+    [
+        ({"call": 1, "embed": 10}, "timeout", "stopped this call after 1 s"),
+        ({"call": 20, "embed": 1}, "error", codes_mcp_module.FAILED),
+    ],
+    ids=["the call's deadline", "the embedding's own limit"],
+)
+def test_serve_stops_an_embedding_that_arrives_in_pieces(
+    served, limits, outcome, message
+):
+    """Each piece comes well within the client's timeout, the whole takes 8 s: only a
+    limit on elapsed time stops it. One worker thread, so the next call shows that
+    the stopped one gave it back."""
+    from embedserver import embedding_server
+
+    with (
+        embedding_server() as embeddings,
+        juena_rag_serve(
+            served, embeddings, **limits, JUENA_RAG_MAX_CONCURRENCY="1"
+        ) as running,
+    ):
+        embeddings.drip = 0.4
+        response, elapsed = ask(running, "query-repo")
+        hung_up = embeddings.hung_up.wait(3)
+        embeddings.drip = 0
+        again, soon = ask(running, "query-repo")
+
+    result = response.json()["result"]
+    assert result["isError"] and message in str(result["content"])
+    assert 1 <= elapsed < 3
+    assert hung_up  # the request was cancelled, not left running
+    assert soon < 1 and again.json()["result"]["structuredContent"]["evidence"]
+    assert outcomes(running) == [outcome, "ok"]
+    # The embedding's own limit is an error, and its line says which.
+    assert ("error=TimeoutError@codes_mcp.py:" in running.stderr) == (
+        outcome == "error"
+    )
+
+
+def test_serve_asks_once_for_codes_mcp_and_retries_for_v1(served):
+    from embedserver import embedding_server
+
+    question = {"query": "How is it run?"}
+    with (
+        embedding_server() as embeddings,
+        juena_rag_serve(served, embeddings) as running,
+    ):
+        embeddings.refuse = 1
+        failed = ask(running, "query-repo")[0].json()["result"]
+        for_mcp = len(embeddings.asked)
+        embeddings.refuse = 1
+        answered = httpx.post(f"{running.base}/v1/search", json=question, timeout=30)
+        for_v1 = len(embeddings.asked) - for_mcp
+
+    assert failed["isError"] and codes_mcp_module.FAILED in str(failed["content"])
+    assert for_mcp == 1
+    assert answered.status_code == 200 and for_v1 == 2
 
 
 # --------------------------------------------------------------------------- #
@@ -929,11 +1346,9 @@ def test_serve_writes_one_audit_line_per_call_with_its_default_logging(served):
 def test_a_failed_key_lookup_answers_503_and_logs_no_details(
     served, monkeypatch, caplog
 ):
-    import psycopg
-
     from juena_rag.store import keys
 
-    def unavailable(connection, key):
+    def unavailable(connection, key, deadline):
         raise psycopg.OperationalError(
             "connection to server at db (10.0.0.5), port 5432 failed: password=hunter2"
         )
@@ -989,7 +1404,9 @@ def test_a_blank_description_lists_as_empty(
         lambda *a, **k: seen.update(k) or codes_mcp_module.FastMCP("x"),
     )
 
-    assert cli._codes_mcp(store, settings_for(store, tmp_path, repo_config=str(config)))
+    assert cli._codes_mcp(
+        store, settings_for(store, tmp_path, repo_config=str(config)), None
+    )
     assert seen["descriptions"] == {"sample": expected}
 
 
@@ -1012,7 +1429,7 @@ def test_a_description_that_is_not_text_is_refused(store, tmp_path, capsys):
     config.write_text(ENTRY.format(description=" [1, 2]"))
 
     assert (
-        _codes_mcp(store, settings_for(store, tmp_path, repo_config=str(config)))
+        _codes_mcp(store, settings_for(store, tmp_path, repo_config=str(config)), None)
         is None
     )
     assert "is not text" in capsys.readouterr().err

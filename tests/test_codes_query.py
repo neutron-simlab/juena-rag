@@ -12,6 +12,9 @@ that returns whatever rows a case needs.
 """
 
 import json
+import threading
+import time
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +23,7 @@ import pytest
 from gitrepo import a_commit, git, needs_git, write
 
 from juena_rag import ChunkBatch, CodeChunk, ManualChunk, SourceMetadata
+from juena_rag.deadline import Deadline, OutOfTime
 from juena_rag.repos import IndexedSource
 from juena_rag.repos import evidence as evidence_module
 from juena_rag.repos import source as source_module
@@ -182,9 +186,9 @@ def corpus(store, database, tmp_path, monkeypatch):
     )
     opened: list[str] = []
 
-    def counting_source(root, revision):
+    def counting_source(root, revision, deadline=None):
         opened.append(str(root))
-        return IndexedSource(root, revision)
+        return IndexedSource(root, revision, deadline)
 
     monkeypatch.setattr(evidence_module, "IndexedSource", counting_source)
 
@@ -1721,3 +1725,166 @@ def test_both_call_passes_share_one_set_of_lookups(clone, monkeypatch):
     assert answer["evidence"] and store.searches == 1
     assert asked.count("pkg/__init__.py") == 1
     assert asked.count("pkg/lib.py") == 1
+
+
+# --------------------------------------------------------------------------- #
+# A deadline for one call
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "ask",
+    [
+        lambda c, d: query_repo(c.code, c.clones, "sample", "How?", deadline=d),
+        lambda c, d: search_text(c.code, c.clones, "sample", "Fq", deadline=d),
+        lambda c, d: read_file(c.code, c.clones, "/repos/sample/lib.py", deadline=d),
+    ],
+    ids=["query-repo", "search-text", "read-file"],
+)
+def test_a_call_past_its_deadline_is_out_of_time_not_a_status(corpus, ask):
+    """Not missing_commit: the clone is fine, the call ran out of time."""
+    with pytest.raises(OutOfTime):
+        ask(corpus, Deadline(0))
+
+    assert corpus.embedded == []
+
+
+def test_a_call_within_its_deadline_answers_as_without_one(corpus):
+    question = ("sample", "Where is the amplitude computed?")
+
+    assert query_repo(
+        corpus.code, corpus.clones, *question, deadline=Deadline(60)
+    ) == query_repo(corpus.code, corpus.clones, *question)
+
+
+@contextmanager
+def locked(database, statement):
+    """Hold the locks ``statement`` takes; for 5 s at most, so that a wait nothing
+    limits fails its test rather than hang it."""
+    database.execute(statement)
+    release = threading.Timer(5, database.rollback)
+    release.start()
+    try:
+        yield
+    finally:
+        release.cancel()
+        database.rollback()
+
+
+LOCK_SOURCES = "LOCK TABLE sources IN ACCESS EXCLUSIVE MODE"
+
+#: Every read of the code-only store, as evidence uses it.
+READS = {
+    "list_sources": lambda reader: reader.list_sources(),
+    "get_structure": lambda reader: reader.get_structure("sample"),
+    "definitions": lambda reader: reader.definitions(["Fq"], sources=["sample"]),
+    "search": lambda reader: reader.search("How is it run?", sources=["sample"]),
+    "status": lambda reader: reader.status(),
+}
+
+
+@pytest.mark.parametrize("read", READS)
+def test_a_read_behind_a_lock_stops_at_the_deadline(corpus, read):
+    embed = corpus.store._embedder.embed_query
+
+    with locked(corpus.database, LOCK_SOURCES):
+        started = time.monotonic()
+        with pytest.raises(OutOfTime):
+            READS[read](corpus.code.within(Deadline(0.3), embed))
+        elapsed = time.monotonic() - started
+
+    assert 0.3 <= elapsed < 2
+    # The connection went back usable, and the lock was all that was wrong.
+    assert READS[read](corpus.code.within(Deadline(30), embed))
+
+
+@contextmanager
+def no_free_connection(pool):
+    held = [pool.getconn() for _ in range(pool.max_size)]
+    try:
+        yield
+    finally:
+        for connection in held:
+            pool.putconn(connection)
+
+
+@pytest.mark.parametrize("read", READS)
+def test_a_read_without_a_free_connection_stops_at_the_deadline(corpus, read):
+    embed = corpus.store._embedder.embed_query
+
+    with no_free_connection(corpus.store._pool):
+        started = time.monotonic()
+        with pytest.raises(OutOfTime):
+            READS[read](corpus.code.within(Deadline(0.3), embed))
+        assert time.monotonic() - started < 2
+
+
+def test_a_key_check_without_a_free_connection_stops_at_the_deadline(corpus):
+    from juena_rag.store.keys import KEY_PREFIX, authenticate_in
+
+    with no_free_connection(corpus.store._pool):
+        started = time.monotonic()
+        with pytest.raises(OutOfTime):
+            authenticate_in(corpus.store, KEY_PREFIX + "x", Deadline(0.3))
+        assert time.monotonic() - started < 2
+
+
+def test_no_query_runs_after_an_embedding_that_came_too_late(corpus, monkeypatch):
+    deadline = Deadline(30)
+
+    def late(question):
+        deadline.end = time.monotonic() - 1
+        return [0.0] * 8
+
+    reader = corpus.code.within(deadline, late)
+    borrowed = []
+    monkeypatch.setattr(
+        corpus.store._pool, "connection", lambda **k: borrowed.append(k)
+    )
+
+    with pytest.raises(OutOfTime):
+        reader.search("How is it run?", sources=["sample"])
+
+    assert borrowed == []
+
+
+def test_each_statement_gets_the_time_left_and_the_limit_stays_in_its_transaction(
+    corpus,
+):
+    """The next user of the connection, such as /v1, has no limit."""
+    from juena_rag.store.waits import connection_until, stop_at
+
+    def limit(connection):
+        return connection.execute(
+            "SELECT setting::int FROM pg_settings WHERE name = 'statement_timeout'"
+        ).fetchone()[0]
+
+    deadline = Deadline(30)
+    with connection_until(corpus.store._pool, deadline) as connection:
+        stop_at(connection, deadline)
+        first = limit(connection)
+        deadline.end -= 20
+        stop_at(connection, deadline)
+        second = limit(connection)
+        connection.commit()
+        after = limit(connection)
+
+    assert 20_000 < first <= 30_000 and 0 < second <= 10_000
+    assert after == 0
+
+
+def test_a_key_check_behind_a_lock_stops_at_the_deadline(corpus):
+    from juena_rag.store.keys import authenticate_in, issue_key
+
+    issued = issue_key(corpus.database, owner="anna", name="test")
+    corpus.database.commit()
+
+    # A row lock: the lookup passes, and the last-use update waits.
+    with locked(corpus.database, "SELECT * FROM api_keys FOR UPDATE"):
+        started = time.monotonic()
+        with pytest.raises(OutOfTime):
+            authenticate_in(corpus.store, issued.key, Deadline(0.3))
+        elapsed = time.monotonic() - started
+
+    assert 0.3 <= elapsed < 2
+    assert authenticate_in(corpus.store, issued.key, Deadline(30))

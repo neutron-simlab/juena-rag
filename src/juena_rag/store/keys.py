@@ -10,7 +10,7 @@ caller. Every time -- issuing, expiry, revocation, last use -- is
 ``statement_timestamp()``, not ``now()``: ``now()`` is the start of the transaction,
 so on a connection already inside one it would accept a key that has since expired,
 or issue one that is already expired.
-Imports nothing outside the standard library.
+Loading this module needs no database driver.
 """
 
 import hashlib
@@ -19,6 +19,8 @@ import secrets
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
+
+from juena_rag.deadline import Deadline
 
 if TYPE_CHECKING:  # pragma: no cover - for type checkers only, never at runtime
     from psycopg import Connection
@@ -185,7 +187,9 @@ def revoke_key(connection: "Connection[Any]", key_id: str) -> bool:
     return row is not None
 
 
-def authenticate(connection: "Connection[Any]", key: str) -> KeyRecord | None:
+def authenticate(
+    connection: "Connection[Any]", key: str, deadline: Deadline | None = None
+) -> KeyRecord | None:
     """The record of an active key, or None for anything else.
 
     Unknown, malformed, expired and revoked keys all give None, so a caller cannot
@@ -195,9 +199,13 @@ def authenticate(connection: "Connection[Any]", key: str) -> KeyRecord | None:
     Args:
         connection: An open connection to a schema with the ``api_keys`` table.
         key: The key as the client sent it.
+        deadline: When each statement must stop. None means no limit.
     """
+    from juena_rag.store.waits import stop_at
+
     if not key.startswith(KEY_PREFIX) or len(key) > _MAX_KEY_LENGTH:
         return None
+    stop_at(connection, deadline)
     row = connection.execute(
         f"""SELECT {_COLUMNS} FROM api_keys
             WHERE key_hash = %s AND revoked_at IS NULL
@@ -207,6 +215,7 @@ def authenticate(connection: "Connection[Any]", key: str) -> KeyRecord | None:
     if row is None:
         return None
     record = KeyRecord(*row)
+    stop_at(connection, deadline)
     connection.execute(
         """UPDATE api_keys SET last_used_at = statement_timestamp()
            WHERE key_id = %s
@@ -228,7 +237,9 @@ def has_key_table(store: "Store") -> bool:
     return row is not None and row[0] is not None
 
 
-def authenticate_in(store: "Store", key: str) -> KeyRecord | None:
+def authenticate_in(
+    store: "Store", key: str, deadline: Deadline | None = None
+) -> KeyRecord | None:
     """:func:`authenticate` on a connection borrowed from the store's pool.
 
     The pool commits when the connection is returned, so the last-use time is
@@ -237,6 +248,13 @@ def authenticate_in(store: "Store", key: str) -> KeyRecord | None:
     Args:
         store: An open store.
         key: The key as the client sent it.
+        deadline: When to stop waiting for the database. None means the pool's
+            own timeout for a connection, and no limit on a statement.
+
+    Raises:
+        OutOfTime: If ``deadline`` passes first.
     """
-    with store._pool.connection() as connection:
-        return authenticate(connection, key)
+    from juena_rag.store.waits import connection_until
+
+    with connection_until(store._pool, deadline) as connection:
+        return authenticate(connection, key, deadline)

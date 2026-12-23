@@ -295,6 +295,136 @@ def test_a_configured_instruction_wraps_the_query_and_only_the_query():
 
 
 # --------------------------------------------------------------------------- #
+# The query on an event loop, where it can be cancelled
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("instruction", [None, "Find the function"])
+async def test_the_async_query_is_the_same_question_and_vector(instruction):
+    from embedserver import DIMENSION, embedding_server
+
+    with embedding_server() as server:
+        embedder = BlabladorEmbedder(
+            api_key="unused",
+            base_url=server.url,
+            dimension=DIMENSION,
+            query_instruction=instruction,
+        )
+        waited = embedder.embed_query("How is it run?")
+        awaited = await embedder.embed_query_async("How is it run?", 10)
+        await embedder.aclose()
+
+    assert awaited == waited
+    assert len(server.asked) == 2 and server.asked[0] == server.asked[1]
+
+
+@pytest.mark.anyio
+async def test_the_async_query_checks_the_width():
+    from embedserver import embedding_server
+
+    with embedding_server() as server:
+        embedder = BlabladorEmbedder(
+            api_key="unused", base_url=server.url, dimension=16
+        )
+        with pytest.raises(DimensionMismatchError):
+            await embedder.embed_query_async("How is it run?", 10)
+        await embedder.aclose()
+
+
+@pytest.mark.anyio
+async def test_cancelling_the_async_query_closes_its_connection():
+    """Each piece arrives well within the client's timeout; the whole takes 8 s."""
+    import anyio
+    from embedserver import DIMENSION, embedding_server
+
+    with embedding_server() as server:
+        server.drip = 0.4
+        embedder = BlabladorEmbedder(
+            api_key="unused", base_url=server.url, dimension=DIMENSION, timeout=2
+        )
+        with anyio.move_on_after(1) as limit:
+            await embedder.embed_query_async("How is it run?", 1)
+
+        assert limit.cancelled_caught
+        assert server.hung_up.wait(3)
+        await embedder.aclose()
+
+
+@pytest.mark.anyio
+async def test_cancelling_during_a_tls_handshake_closes_its_socket():
+    """The redirect uses up most of the time first, so that the caller cancels before
+    connecting gives up by itself."""
+    import anyio
+    from embedserver import DIMENSION, embedding_server, silent_tls_server
+
+    with embedding_server() as server, silent_tls_server() as (url, open_for):
+        server.redirect, server.drip = url, 1.4
+        embedder = BlabladorEmbedder(
+            api_key="unused", base_url=server.url, dimension=DIMENSION, max_retries=0
+        )
+        with anyio.move_on_after(2) as limit:
+            await embedder.embed_query_async("How is it run?", 2)
+
+        assert limit.cancelled_caught
+        assert open_for.get(timeout=3) < 0.75  # 0.8 s, had connecting given up
+        await embedder.aclose()
+
+
+@pytest.mark.anyio
+async def test_closing_after_a_cancelled_handshake_is_not_cut_short():
+    """The cancel that ended the handshake is still in force while it closes."""
+    from types import SimpleNamespace
+
+    import anyio.lowlevel
+
+    from juena_rag.embedding.blablador import _close_if_handshake_fails
+
+    class Connection:
+        closed = False
+
+        async def aclose(self):
+            await anyio.lowlevel.checkpoint()
+            self.closed = True
+
+    connection, request = Connection(), SimpleNamespace(extensions={})
+    await _close_if_handshake_fails(request)
+    trace = request.extensions["trace"]
+    await trace("connection.connect_tcp.complete", {"return_value": connection})
+    with anyio.CancelScope() as cancelled:
+        cancelled.cancel()
+        await trace("connection.start_tls.failed", {"exception": None})
+
+    assert connection.closed
+
+
+@pytest.mark.anyio
+async def test_closing_closes_the_async_client_and_builds_none():
+    from embedserver import DIMENSION, embedding_server
+
+    with embedding_server() as server:
+        embedder = BlabladorEmbedder(
+            api_key="unused", base_url=server.url, dimension=DIMENSION
+        )
+        await embedder.aclose()
+        assert "_async_client" not in vars(embedder)
+
+        first = await embedder.embed_query_async("How is it run?", 10)
+        client = embedder._async_client
+        await embedder.aclose()
+        assert client.is_closed()
+
+        # Usable again, with a new client.
+        assert await embedder.embed_query_async("How is it run?", 10) == first
+        await embedder.aclose()
+
+
+# --------------------------------------------------------------------------- #
 # Configuration
 # --------------------------------------------------------------------------- #
 
